@@ -7,6 +7,10 @@ from cel import cel
 
 logger = logging.getLogger("netcheck.validation")
 
+# cel warns when a custom function fails, and the text can quote its input, e.g. a secret passed to
+# parse_yaml. The operator also expects nothing but JSON in the probe's output.
+logging.getLogger("cel").setLevel(logging.ERROR)
+
 
 class NetcheckConfigError(ValueError):
     """The check configuration is invalid. Messages must not contain resolved context values."""

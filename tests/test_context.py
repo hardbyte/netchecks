@@ -178,6 +178,8 @@ class TestJsonTemplateReplacement:
             ("{{ parse_json(ctx.j) }}", {"k": 2}),
             ("id-{{ ctx.n }}", "id-7"),
             ("{{ ctx.n }}{{ ctx.s }}", "7text"),
+            ("{{ ctx.yes }}-{{ ctx.nil }}-{{ ctx.obj }}", 'true-null-{"a": [1, null]}'),
+            ("{{\n  ctx.n\n}}", 7),
         ],
     )
     def test_types(self, template, expected):
@@ -194,7 +196,7 @@ class TestJsonTemplateReplacement:
         assert result == {"text": [[7, None], {"x": True}], "literal": [1, False, None, 2.5, {}]}
         assert body == original
 
-    @pytest.mark.parametrize("template", ["{{ ctx.missing }}", "id-{{ missing.key }}", "{{ ctx. }}", "{{ parse_json(ctx.s) }}"])
+    @pytest.mark.parametrize("template", ["{{ ctx.missing }}", "id-{{ missing.key }}", "{{ ctx. }}", "{{ ctx.n / 0 }}", "{{ parse_json(ctx.s) }}"])
     def test_unresolvable_template_is_an_error(self, template):
         with pytest.raises(NetcheckConfigError, match="Could not evaluate template"):
             replace_json_template({"a": template}, JSON_CONTEXT)

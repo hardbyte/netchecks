@@ -1,8 +1,12 @@
 """Tests for JSON request bodies, run against a local echo server."""
 
 import json
+import socket
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import quote
 
 import pytest
 from typer.testing import CliRunner
@@ -21,7 +25,17 @@ def echo_server():
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             received.append({"method": self.command, "content-type": self.headers.get("Content-Type"), "body": body})
+            if self.path == "/redirect":
+                self.send_response(302, body.decode())
+                self.send_header("Location", f"/missing?{quote(body)}")
+                self.end_headers()
+                return
+            if self.path.startswith("/missing"):
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
+            self.send_header("X-Echo", body.decode("latin-1"))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -122,6 +136,7 @@ def test_json_content_type_can_be_overridden(echo_server, run_rules):
         ({"method": "post", "json": {}, "body": "x"}, "Use 'json'"),
         ({"method": "post", "json": "{{ ctx.missing }}"}, "ctx.missing"),
         ({"method": "post", "json": "{{ timestamp('2026-01-01T00:00:00Z') }}"}, "can't represent"),
+        ({"method": "post", "json": "\ud800"}, "can't represent"),
     ],
 )
 def test_invalid_rule_stops_the_run_before_any_request(echo_server, run_rules, rule, message):
@@ -155,6 +170,57 @@ def test_http_command_rejects_invalid_json_option(echo_server, args, exit_code):
 
     assert runner.invoke(app, ["http", "--url", url, *args]).exit_code == exit_code
     assert received == []
+
+
+@pytest.mark.parametrize("expected", ["pass", "fail"])
+def test_payload_reflected_in_an_error_is_redacted(echo_server, run_rules, expected):
+    url, _ = echo_server
+    rule = {"url": f"{url}redirect", "method": "post", "json": "{{ ctx.token }}", "expected": expected}
+
+    output = run_rules(rule)
+
+    result = results(output)[0]
+    assert result["status"] == "fail"
+    assert result["data"]["status-code"] == 404
+    assert result["data"]["exception"] == "HTTPError (details REDACTED)"
+    assert SECRET not in output.output
+    assert SECRET in run_rules(rule, args=["--disable-redaction"]).stdout
+
+
+def test_error_without_a_response_keeps_its_details(run_rules):
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{unused.getsockname()[1]}/"
+        result = results(run_rules({"url": url, "method": "post", "json": {}}))[0]
+
+    assert "refused" in result["data"]["exception"]
+
+
+def test_failed_parse_does_not_log_its_input(tmp_path):
+    config = {
+        "contexts": [{"name": "ctx", "type": "inline", "data": {"bad": f"{{ {SECRET}: ["}}],
+        "assertions": [
+            {
+                "name": "a",
+                "rules": [{"type": "http", "url": "http://127.0.0.1/", "method": "post", "json": "{{ parse_yaml(ctx.bad) }}"}],
+            }
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+
+    # A subprocess, because pytest's log capture hides what the default handler writes to stderr
+    result = subprocess.run(
+        [sys.executable, "-m", "netcheck.cli", "run", "--config", str(path)], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 1
+    assert "Could not evaluate template" in " ".join(result.stderr.split())
+    assert SECRET not in result.stdout + result.stderr
+
+
+def test_json_is_ignored_on_other_rule_types(run_rules):
+    results(run_rules({"type": "internal", "command": "true", "json": "{{ ctx.missing }}"}))
 
 
 def test_expected_fail_redacts_payload(echo_server, run_rules):

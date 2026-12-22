@@ -70,7 +70,7 @@ def run_from_config(
         (i, j): replace_json_template(rule["json"], context)
         for i, assertion in enumerate(netchecks_config["assertions"])
         for j, rule in enumerate(assertion["rules"])
-        if "json" in rule
+        if rule.get("type") == "http" and "json" in rule
     }
 
     # Replace any template strings in the config
@@ -241,8 +241,13 @@ def check_individual_assertion(
     # A response can echo the request body, so both are redacted together
     if not include_payload and "json" in test_detail["spec"]:
         test_detail["spec"]["json"] = "REDACTED"
-        if "body" in test_detail["data"]:
-            test_detail["data"]["body"] = "REDACTED"
+        data = test_detail["data"]
+        for field in ("headers", "body"):
+            if field in data:
+                data[field] = "REDACTED"
+        # Once a server has responded, the error can quote its reason phrase or a redirect URL
+        if "exception" in data and data.get("outcome") == Outcome.reached:
+            data["exception"] = f"{data['exception-type']} (details REDACTED)"
 
     logger.info(f"Probe result: {test_detail}")
 

@@ -11,14 +11,15 @@
 - Rules with a custom `validate.pattern` keep their results, except that inconclusive checks are now `error` instead of `pass`. To keep asserting on a response such as a 404, add a pattern: `data['status-code'] in [200, 201]` reproduces the old behavior.
 - If you alert on failed PolicyReport results, alert on `error` as well.
 - Namespaces that block DNS should use an IP address in `expected: fail` rules. The compliance examples now do.
-- **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead.
+- **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead. A `json` field was ignored too, and is now sent.
 
 ### CLI
 
 - **JSON request bodies** for HTTP checks ([#352](https://github.com/hardbyte/netchecks/issues/352)): set `json` on an HTTP rule in the CLI configuration or a `NetworkAssertion`, or pass `--json` to `netcheck http`. Templates in the body keep their types, so numbers, booleans, nulls, objects and arrays are sent as such.
-- The request body, and the response to a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
+- The request body, and the response headers, body and error details of a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
 - `http` and `tcp` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.
 - Results of `expected: fail` rules explain a `fail` or `error` in `message`, which the operator copies into the PolicyReport.
+- A validation pattern or template whose `parse_json`, `parse_yaml` or `b64decode` call fails no longer writes a warning to stderr. The warning could quote the input, and it mixed with the JSON results in the probe pod's log.
 - `--should-fail -v` no longer prints that a check worked when it failed as expected, and the reverse.
 
 ### Operator

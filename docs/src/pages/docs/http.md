@@ -107,12 +107,20 @@ spec:
 
 A value that is exactly one [template](/docs/external-data) keeps its type, so `retries` is sent as the number `3`.
 Values from Secrets and ConfigMaps are strings. Use `parse_json` to convert them, for example
-`"{{ parse_json(api.LIMITS) }}"`. The run fails with a configuration error if a template in the body
+`"{{ parse_json(api.LIMITS) }}"`. In a longer string such as `"item-{{ settings.retries }}"` the value is inserted as
+text. The run fails with a configuration error if a template in the body
 can't be evaluated.
 
-The request body and the response body are redacted from the report, because a response can repeat what was sent.
+The request body and the response headers and body are redacted from the report, because a response can repeat
+what was sent. So are the details of an error that follows a response.
 Validation patterns can still use `spec.json` and `data.body`. See [Redaction](/docs/external-data#redaction).
 The body is also stored in the NetworkAssertion and its ConfigMap, so take sensitive values from a Secret.
+
+{% callout title="Redirects" type="warning" %}
+Netchecks follows redirects. After a `301`, `302` or `303` response to a `post`, the next request is usually a `get`
+without the body, and the rule validates that final response. After a `307` or `308` the body is sent again, even
+to a different host.
+{% /callout %}
 
 {% callout title="Null values" type="warning" %}
 Client-side `kubectl apply` removes null fields from a resource, so they never reach the probe. Use

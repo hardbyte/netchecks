@@ -79,7 +79,7 @@ def encode_json_body(method: str, headers: dict[str, str] | None, json_body) -> 
                 raise NetcheckConfigError("A 'json' request body conflicts with the rule's non-JSON Content-Type header")
 
     try:
-        return json.dumps(json_body, allow_nan=False).encode()
+        return json.dumps(json_body, allow_nan=False, ensure_ascii=False).encode()
     except (TypeError, ValueError):
         raise NetcheckConfigError("The 'json' request body contains a value that JSON can't represent") from None
 
