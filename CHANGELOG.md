@@ -12,6 +12,10 @@
 - If you alert on failed PolicyReport results, alert on `error` as well.
 - Namespaces that block DNS should use an IP address in `expected: fail` rules. The compliance examples now do.
 
+### Operator
+
+- `spec.template.spec.runtimeClassName` is applied to probe pods, so probes can run under the same runtime as the workload they stand in for, such as gVisor or Kata Containers. It was ignored before.
+
 ### CLI
 
 - `http` and `tcp` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.

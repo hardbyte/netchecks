@@ -734,8 +734,8 @@ fn build_job_spec(na: &NetworkAssertion, config: &OperatorConfig) -> JobSpec {
 
 /// Apply user-provided template overrides to the pod template.
 ///
-/// Supports overriding metadata labels/annotations and spec fields
-/// like serviceAccountName.
+/// Supports metadata labels/annotations and the spec fields serviceAccountName,
+/// nodeSelector and runtimeClassName. Anything else in the template is ignored.
 fn apply_template_overrides(pod_template: &mut PodTemplateSpec, overrides: &serde_json::Value) {
     if let Some(meta_overrides) = overrides.get("metadata") {
         let metadata = pod_template
@@ -771,6 +771,13 @@ fn apply_template_overrides(pod_template: &mut PodTemplateSpec, overrides: &serd
                 .and_then(|v| v.as_str())
             {
                 pod_spec.service_account_name = Some(sa_name.to_string());
+            }
+
+            if let Some(runtime_class) = spec_overrides
+                .get("runtimeClassName")
+                .and_then(|v| v.as_str())
+            {
+                pod_spec.runtime_class_name = Some(runtime_class.to_string());
             }
 
             if let Some(node_selector) = spec_overrides
@@ -1521,6 +1528,23 @@ mod tests {
 
         let container = &job_spec.template.spec.as_ref().unwrap().containers[0];
         assert!(container.resources.is_none());
+    }
+
+    #[test]
+    fn scheduled_and_one_off_probes_use_runtime_class() {
+        let mut na = test_network_assertion("sandboxed", vec![simple_http_rule()]);
+        na.spec.template = Some(serde_json::json!({
+            "spec": {"runtimeClassName": "gvisor"}
+        }));
+
+        let job = build_job(&na, &test_config()).unwrap();
+        let job_pod_spec = job.spec.unwrap().template.spec.unwrap();
+        assert_eq!(job_pod_spec.runtime_class_name.as_deref(), Some("gvisor"));
+
+        let cron_job = build_cron_job(&na, &test_config(), "@hourly").unwrap();
+        let cron_job_spec = cron_job.spec.job_template.spec.unwrap();
+        let cron_pod_spec = cron_job_spec.template.spec.unwrap();
+        assert_eq!(cron_pod_spec.runtime_class_name.as_deref(), Some("gvisor"));
     }
 
     #[test]
