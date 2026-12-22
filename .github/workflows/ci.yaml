@@ -428,7 +428,10 @@ jobs:
       - name: Load Postgres Image into Kind
         run: |
           docker pull postgres:18
-          kind load docker-image postgres:18
+          # `kind load docker-image` imports every platform in the image's index, but the
+          # containerd image store only pulls the runner's own platform.
+          docker save --platform linux/amd64 -o "$RUNNER_TEMP/postgres-image.tar" postgres:18
+          kind load image-archive "$RUNNER_TEMP/postgres-image.tar"
 
       - name: Install Cilium
         run: |
@@ -449,8 +452,11 @@ jobs:
         run: |
           docker pull ${{env.IMAGE_REGISTRY}}/${{env.IMAGE_REPOSITORY}}/${{env.PROBE_IMAGE_NAME}}:sha-${GITHUB_SHA::7}
           docker pull ${{env.IMAGE_REGISTRY}}/${{env.IMAGE_REPOSITORY}}/${{env.OPERATOR_IMAGE_NAME}}:sha-${GITHUB_SHA::7}
-          kind load docker-image ${{env.IMAGE_REGISTRY}}/${{env.IMAGE_REPOSITORY}}/${{env.PROBE_IMAGE_NAME}}:sha-${GITHUB_SHA::7}
-          kind load docker-image ${{env.IMAGE_REGISTRY}}/${{env.IMAGE_REPOSITORY}}/${{env.OPERATOR_IMAGE_NAME}}:sha-${GITHUB_SHA::7}
+          # Loaded from an archive for the same reason as the Postgres image
+          docker save --platform linux/amd64 -o "$RUNNER_TEMP/netchecks-images.tar" \
+            ${{env.IMAGE_REGISTRY}}/${{env.IMAGE_REPOSITORY}}/${{env.PROBE_IMAGE_NAME}}:sha-${GITHUB_SHA::7} \
+            ${{env.IMAGE_REGISTRY}}/${{env.IMAGE_REPOSITORY}}/${{env.OPERATOR_IMAGE_NAME}}:sha-${GITHUB_SHA::7}
+          kind load image-archive "$RUNNER_TEMP/netchecks-images.tar"
       - name: Download probe image artifact (fork PR)
         if: env.CAN_PUSH != 'true'
         uses: actions/download-artifact@v8
