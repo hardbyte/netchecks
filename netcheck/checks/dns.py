@@ -4,6 +4,8 @@ import logging
 import dns.resolver
 from dns.exception import Timeout
 
+from netcheck.checks.outcome import Outcome
+
 logger = logging.getLogger("netcheck.dns")
 
 
@@ -46,14 +48,28 @@ def get_A_records_by_dns_lookup(
         for IPval in answer:
             result["A"].append(IPval.to_text())
         result["response-code"] = "NOERROR"
+        result["outcome"] = Outcome.reached
     except Timeout:
+        # A policy that drops DNS traffic and a nameserver that is down look the
+        # same from here, so a timeout is treated as blocked, the way tcp does.
+        # Pair an `expected: fail` lookup with an `expected: pass` lookup against
+        # the same server when the difference matters.
         result["response-code"] = "TIMEOUT"
+        result["outcome"] = Outcome.blocked
     except dns.resolver.NXDOMAIN:
+        # The name does not exist. That is an answer, so the query was not blocked.
         result["response-code"] = "NXDOMAIN"
+        result["outcome"] = Outcome.blocked
     except dns.exception.DNSException as e:
         result["response-code"] = "DNSERROR"
         result["exception-type"] = e.__class__.__name__
         result["exception"] = str(e)
+        # A server that refuses the query answered it, so the query was not blocked.
+        # Anything else (SERVFAIL, a malformed reply) says nothing about the path.
+        if isinstance(e, dns.resolver.NoNameservers) and "REFUSED" in str(e):
+            result["outcome"] = Outcome.blocked
+        else:
+            result["outcome"] = Outcome.inconclusive
 
     return result
 
