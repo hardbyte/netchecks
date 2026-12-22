@@ -73,6 +73,7 @@ def netchecks(k8s_namespace):
                 -n {k8s_namespace} \
                 --set operator.image.tag={IMAGE_TAG} \
                 --set probeConfig.image.tag={IMAGE_TAG} \
+                --set probeConfig.startDeadlineSeconds=60 \
                 --set crds.keep=false
             """,
             shell=True,

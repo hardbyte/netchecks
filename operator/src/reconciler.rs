@@ -4,16 +4,19 @@
 //! rules, create Job/CronJob to run the probe, collect results from completed
 //! pods, and upsert a PolicyReport.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use k8s_openapi::api::batch::v1::{CronJob, CronJobSpec, Job, JobSpec, JobTemplateSpec};
 use k8s_openapi::api::core::v1::{
     ConfigMap, ConfigMapVolumeSource, Container, Pod, PodSpec, PodTemplateSpec, SecretVolumeSource,
     Volume, VolumeMount,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
 };
@@ -22,8 +25,11 @@ use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
 use tracing::info;
 
+use crate::checks::{is_new_run, result_timestamp, update_checks, Execution};
 use crate::context::{DiscoveryError, OperatorConfig, OperatorContext};
-use crate::crd::{common_labels, ContextSpec, NetworkAssertion, Rule, StatusCondition};
+use crate::crd::{
+    common_labels, CheckStatus, ContextSpec, NetworkAssertion, Rule, StatusCondition,
+};
 
 /// Errors that can occur during reconciliation.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +80,7 @@ struct ReconcileOutcome {
     action: Action,
     job_name: String,
     probe: ProbeState,
+    checks: Option<Vec<CheckStatus>>,
 }
 
 /// What the probe Jobs of an assertion currently say about it.
@@ -84,10 +91,11 @@ enum ProbeState {
     Waiting { last_attempt: Option<String> },
     /// The latest finished run reported results.
     Completed { summary: serde_json::Value },
-    /// The latest finished run ended without reporting results.
+    /// The latest run ended, or never started, without reporting results.
     Failed {
         summary: serde_json::Value,
         message: String,
+        execution: Execution,
     },
 }
 
@@ -132,29 +140,36 @@ async fn reconcile_inner(
         delete_stale_cronjob(&ctx.kube_client, &name, &namespace).await?;
     }
 
-    // Step 3: Process completed probe pods
-    let probe = process_finished_jobs(&ctx, &resource, &namespace).await?;
+    // Step 3: Process finished and overdue probe jobs
+    let ProbeOutcome {
+        state: probe,
+        checks,
+        recheck_after,
+    } = process_probe_jobs(&ctx, &resource, &namespace).await?;
 
     guard.record_result("success", "Reconciled");
 
     // Determine requeue interval
-    let action = if resource.spec.schedule.is_some() {
+    let requeue_after = if resource.spec.schedule.is_some() {
         // Scheduled assertion — owns(cronjobs) provides event-driven updates;
         // this requeue is a safety net.
-        Action::requeue(Duration::from_secs(300))
+        Duration::from_secs(300)
     } else if !matches!(probe, ProbeState::Waiting { .. }) {
         // One-time job finished and its outcome is recorded — slow requeue
-        Action::requeue(Duration::from_secs(3600))
+        Duration::from_secs(3600)
     } else {
         // One-time job still running — requeue to check again
         // (also triggered earlier via owns() on Job changes)
-        Action::requeue(Duration::from_secs(60))
+        Duration::from_secs(60)
     };
+    // Nothing changes in the cluster when a probe exceeds its start deadline.
+    let requeue_after = recheck_after.map_or(requeue_after, |after| after.min(requeue_after));
 
     Ok(ReconcileOutcome {
-        action,
+        action: Action::requeue(requeue_after),
         job_name: name,
         probe,
+        checks,
     })
 }
 
@@ -220,10 +235,17 @@ fn status_for_probe(probe: &ProbeState) -> (StatusCondition, Option<&serde_json:
             build_condition("True", "ProbeComplete", &format_summary_message(summary)),
             Some(summary),
         ),
-        ProbeState::Failed { summary, message } => (
-            build_condition("False", "ProbeFailed", message),
-            Some(summary),
-        ),
+        ProbeState::Failed {
+            summary,
+            message,
+            execution,
+        } => {
+            let reason = match execution {
+                Execution::Ran => "ProbeFailed",
+                Execution::NeverStarted => "ProbeNotStarted",
+            };
+            (build_condition("False", reason, message), Some(summary))
+        }
         ProbeState::Waiting { last_attempt: None } => (
             build_condition(
                 "Unknown",
@@ -265,7 +287,7 @@ async fn update_status_success(
 
     let (condition, summary) = status_for_probe(&outcome.probe);
 
-    let status_patch = serde_json::json!({
+    let mut status_patch = serde_json::json!({
         "status": {
             "observedGeneration": generation,
             "jobName": outcome.job_name,
@@ -273,6 +295,9 @@ async fn update_status_success(
             "summary": summary.map(summary_merge_patch),
         }
     });
+    if let Some(checks) = &outcome.checks {
+        status_patch["status"]["checks"] = serde_json::to_value(checks)?;
+    }
 
     let na_api: Api<NetworkAssertion> = Api::namespaced(client.clone(), &namespace);
     na_api
@@ -812,15 +837,87 @@ fn job_has_condition(job: &Job, condition_type: &str) -> bool {
         })
 }
 
-/// The most recently started Job that has either completed or given up.
+/// The latest run of an assertion whose outcome is known.
+#[derive(Debug)]
+enum LatestRun<'a> {
+    /// The Job completed or gave up.
+    Finished(&'a Job),
+    /// The probe exceeded its start deadline at `overdue_since`.
+    NeverStarted {
+        job: &'a Job,
+        overdue_since: DateTime<Utc>,
+        message: String,
+    },
+}
+
+fn to_utc(time: &Time) -> DateTime<Utc> {
+    DateTime::from_timestamp(time.0.as_second(), 0).unwrap_or_default()
+}
+
+/// Whether the outcome of a Job is final.
+fn job_is_finished(job: &Job) -> bool {
+    job_has_condition(job, "Complete") || job_has_condition(job, "Failed")
+}
+
+/// The Jobs that aren't being deleted, most recently created first.
+fn newest_first(mut jobs: Vec<Job>) -> Vec<Job> {
+    jobs.retain(|j| j.metadata.deletion_timestamp.is_none());
+    jobs.sort_by_key(|j| Reverse(j.metadata.creation_timestamp.clone()));
+    jobs
+}
+
+/// Since when a Job has been waiting for its probe to start, and why.
 ///
-/// A failed Job counts as a run: skipping it would leave the results of an
-/// older successful run standing as if they were current.
-fn latest_finished_job(jobs: &[Job]) -> Option<&Job> {
-    jobs.iter()
-        .filter(|j| j.metadata.deletion_timestamp.is_none())
-        .filter(|j| job_has_condition(j, "Complete") || job_has_condition(j, "Failed"))
-        .max_by_key(|j| j.metadata.creation_timestamp.clone())
+/// Returns `None` if the probe is running, or if it ran and is being retried.
+fn waiting_to_start(job: &Job, pods: &[Pod]) -> Option<(DateTime<Utc>, String)> {
+    let status = job.status.as_ref()?;
+    let Some(pod) = pods
+        .iter()
+        .max_by_key(|p| p.metadata.creation_timestamp.clone())
+    else {
+        // Kubernetes refuses to create the pod, for example because its runtime
+        // class doesn't exist. Only the Job's events say why.
+        let attempted = status.failed.unwrap_or(0) > 0;
+        // Unset while the Job is suspended.
+        let started = status.start_time.as_ref().filter(|_| !attempted)?;
+        return Some((
+            to_utc(started),
+            format!(
+                "No pod could be created. See the events of job {}.",
+                job.name_any()
+            ),
+        ));
+    };
+
+    let pod_status = pod.status.as_ref();
+    let phase = pod_status.and_then(|s| s.phase.as_deref());
+    if phase.is_some_and(|phase| phase != "Pending") {
+        return None;
+    }
+    let container_reason = pod_status
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|statuses| {
+            statuses
+                .iter()
+                .find_map(|c| c.state.as_ref()?.waiting.as_ref()?.reason.as_deref())
+        });
+    let scheduling_reason = pod_status
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|conditions| {
+            conditions
+                .iter()
+                .find(|c| c.type_ == "PodScheduled" && c.status == "False")?
+                .reason
+                .as_deref()
+        });
+    let reason = container_reason
+        .or(scheduling_reason)
+        .map(|reason| format!("Waiting on {reason}. "))
+        .unwrap_or_default();
+    Some((
+        to_utc(pod.metadata.creation_timestamp.as_ref()?),
+        format!("{reason}See the events of pod {}.", pod.name_any()),
+    ))
 }
 
 /// The newest pod in the given phase.
@@ -921,12 +1018,67 @@ fn job_failed_at(job: &Job) -> Option<String> {
         .map(|t| t.0.to_string())
 }
 
-/// Record the outcome of the latest finished probe Job in a PolicyReport.
-async fn process_finished_jobs(
+/// The latest run whose outcome is known, or when to look again.
+///
+/// The outcome of a run is final once its Job has finished. A Job whose probe
+/// can't start never finishes by itself, so it counts once it exceeds the start
+/// deadline: skipping it would leave an older result standing as if it were
+/// current. The Job is left alone, and replaces the error with its results if
+/// the probe starts after all.
+async fn find_latest_run<'a, F>(
+    jobs_newest_first: &'a [Job],
+    start_deadline: Duration,
+    now: DateTime<Utc>,
+    list_pods: impl Fn(String) -> F,
+) -> Result<(Option<LatestRun<'a>>, Option<Duration>), ReconcileError>
+where
+    F: Future<Output = Result<Vec<Pod>, ReconcileError>>,
+{
+    let mut recheck_after: Option<Duration> = None;
+    for job in jobs_newest_first {
+        if job_is_finished(job) {
+            return Ok((Some(LatestRun::Finished(job)), recheck_after));
+        }
+        let pods = list_pods(job_pod_selector(job)).await?;
+        let Some((waiting_since, cause)) = waiting_to_start(job, &pods) else {
+            continue;
+        };
+        let overdue_since = waiting_since + start_deadline;
+        if let Ok(remaining) = (overdue_since - now).to_std() {
+            // Rounded up, so that the deadline has passed at the next look.
+            let remaining = remaining + Duration::from_secs(1);
+            recheck_after = Some(recheck_after.map_or(remaining, |other| other.min(remaining)));
+            continue;
+        }
+        let message = format!(
+            "Probe did not start within {} seconds. {cause}",
+            start_deadline.as_secs()
+        );
+        let run = LatestRun::NeverStarted {
+            job,
+            overdue_since,
+            message,
+        };
+        return Ok((Some(run), recheck_after));
+    }
+    Ok((None, recheck_after))
+}
+
+/// What a look at the probe Jobs of an assertion found.
+struct ProbeOutcome {
+    state: ProbeState,
+    /// Updated `status.checks`, or `None` if no new outcome is known.
+    checks: Option<Vec<CheckStatus>>,
+    /// When a probe that hasn't started yet exceeds its deadline.
+    recheck_after: Option<Duration>,
+}
+
+/// Record the outcome of the latest probe run in a PolicyReport.
+async fn process_probe_jobs(
     ctx: &OperatorContext,
     na: &NetworkAssertion,
     namespace: &str,
-) -> Result<ProbeState, ReconcileError> {
+) -> Result<ProbeOutcome, ReconcileError> {
     let client = &ctx.kube_client;
     let observability = &ctx.observability;
     let name = na.name_any();
@@ -939,53 +1091,88 @@ async fn process_finished_jobs(
         .list(&ListParams::default().labels(&job_selector))
         .await?
         .items;
-
-    let Some(job) = latest_finished_job(&jobs) else {
-        let retrying = jobs
-            .iter()
-            .filter(|j| j.metadata.deletion_timestamp.is_none())
-            .filter(|j| j.status.as_ref().and_then(|s| s.failed).unwrap_or(0) > 0)
-            .max_by_key(|j| j.metadata.creation_timestamp.clone());
-        let last_attempt = match retrying {
-            Some(job) => {
-                let pods = pods_api
-                    .list(&ListParams::default().labels(&job_pod_selector(job)))
-                    .await?;
-                Some(describe_probe_failure(job, &pods.items))
-            }
-            None => None,
-        };
-        return Ok(ProbeState::Waiting { last_attempt });
+    let jobs = newest_first(jobs);
+    let list_pods = |selector: String| {
+        let pods_api = pods_api.clone();
+        async move {
+            let params = ListParams::default().labels(&selector);
+            Ok(pods_api.list(&params).await?.items)
+        }
     };
 
-    let pods = pods_api
-        .list(&ListParams::default().labels(&job_pod_selector(job)))
-        .await?
-        .items;
+    let (latest_run, recheck_after) = find_latest_run(
+        &jobs,
+        ctx.config.probe_start_deadline,
+        Utc::now(),
+        &list_pods,
+    )
+    .await?;
+    let waiting = |last_attempt| ProbeOutcome {
+        state: ProbeState::Waiting { last_attempt },
+        checks: None,
+        recheck_after,
+    };
+
+    let job = match latest_run {
+        Some(LatestRun::Finished(job)) => job,
+        Some(LatestRun::NeverStarted {
+            job,
+            overdue_since,
+            message,
+        }) => {
+            let results = failed_probe_results(
+                &na.spec.rules,
+                &message,
+                Some(overdue_since.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            );
+            let (state, checks) = report_probe_failure(
+                ctx,
+                na,
+                namespace,
+                job,
+                &results,
+                Execution::NeverStarted,
+                message,
+            )
+            .await?;
+            return Ok(ProbeOutcome {
+                state,
+                checks: Some(checks),
+                recheck_after,
+            });
+        }
+        None => {
+            let retrying = jobs
+                .iter()
+                .find(|j| j.status.as_ref().and_then(|s| s.failed).unwrap_or(0) > 0);
+            let last_attempt = match retrying {
+                Some(job) => Some(describe_probe_failure(
+                    job,
+                    &list_pods(job_pod_selector(job)).await?,
+                )),
+                None => None,
+            };
+            return Ok(waiting(last_attempt));
+        }
+    };
+
+    let pods = list_pods(job_pod_selector(job)).await?;
 
     if job_has_condition(job, "Failed") {
         let message = describe_probe_failure(job, &pods);
-        tracing::warn!(name, namespace, job = %job.name_any(), message, "probe job failed");
-
-        let probe_results = failed_probe_results(&na.spec.rules, &message, job_failed_at(job));
-        let summary = summarize_results(&probe_results);
-        let report_resource = ctx.policy_report_resource().await?;
-        upsert_policy_report(
-            client,
-            report_resource,
-            &probe_results,
-            na,
-            namespace,
-            &ctx.config,
-            &summary,
-        )
-        .await?;
-        observability.record_policy_report_updated();
-        return Ok(ProbeState::Failed { summary, message });
+        let results = failed_probe_results(&na.spec.rules, &message, job_failed_at(job));
+        let (state, checks) =
+            report_probe_failure(ctx, na, namespace, job, &results, Execution::Ran, message)
+                .await?;
+        return Ok(ProbeOutcome {
+            state,
+            checks: Some(checks),
+            recheck_after,
+        });
     }
 
     let Some(pod) = latest_pod_in_phase(&pods, "Succeeded") else {
-        return Ok(ProbeState::Waiting { last_attempt: None });
+        return Ok(waiting(None));
     };
 
     let pod_name = pod.name_any();
@@ -995,7 +1182,7 @@ async fn process_finished_jobs(
 
     if log.starts_with("unable to retrieve container logs") {
         tracing::warn!(pod = %pod_name, "unable to retrieve container logs");
-        return Ok(ProbeState::Waiting { last_attempt: None });
+        return Ok(waiting(None));
     }
 
     let probe_results: serde_json::Value = serde_json::from_str(&log).map_err(|err| {
@@ -1015,21 +1202,81 @@ async fn process_finished_jobs(
     )
     .await?;
 
-    // Record probe duration metrics
-    record_probe_metrics(&probe_results, &name, observability);
+    let recorded = recorded_checks(na);
+    record_probe_metrics(&probe_results, &name, recorded, observability);
 
     observability.record_policy_report_updated();
-    Ok(ProbeState::Completed { summary })
+    Ok(ProbeOutcome {
+        state: ProbeState::Completed { summary },
+        checks: Some(update_checks(
+            recorded,
+            &na.spec.rules,
+            &probe_results,
+            Execution::Ran,
+        )),
+        recheck_after,
+    })
+}
+
+/// The state of each rule as of the last reconcile.
+fn recorded_checks(na: &NetworkAssertion) -> &[CheckStatus] {
+    na.status.as_ref().map_or(&[], |status| &status.checks)
+}
+
+/// Report every rule as `error` because its probe has no results.
+async fn report_probe_failure(
+    ctx: &OperatorContext,
+    na: &NetworkAssertion,
+    namespace: &str,
+    job: &Job,
+    results: &serde_json::Value,
+    execution: Execution,
+    message: String,
+) -> Result<(ProbeState, Vec<CheckStatus>), ReconcileError> {
+    tracing::warn!(
+        name = na.name_any(),
+        namespace,
+        job = %job.name_any(),
+        message,
+        "probe has no results"
+    );
+
+    let summary = summarize_results(results);
+    let report_resource = ctx.policy_report_resource().await?;
+    upsert_policy_report(
+        &ctx.kube_client,
+        report_resource,
+        results,
+        na,
+        namespace,
+        &ctx.config,
+        &summary,
+    )
+    .await?;
+    ctx.observability.record_policy_report_updated();
+
+    let checks = update_checks(recorded_checks(na), &na.spec.rules, results, execution);
+    let state = ProbeState::Failed {
+        summary,
+        message,
+        execution,
+    };
+    Ok((state, checks))
 }
 
 /// Record probe timing metrics from the results.
+///
+/// The latest finished run is read again on every reconcile, so results that
+/// `recorded` already covers are skipped to count each run once.
 fn record_probe_metrics(
     probe_results: &serde_json::Value,
     assertion_name: &str,
+    recorded: &[CheckStatus],
     observability: &crate::observability::OperatorObservability,
 ) {
     if let Some(assertions) = probe_results.get("assertions").and_then(|a| a.as_array()) {
         for assertion in assertions {
+            let rule_name = assertion["name"].as_str().unwrap_or_default();
             if let Some(results) = assertion.get("results").and_then(|r| r.as_array()) {
                 for result in results {
                     let probe_type = result
@@ -1038,18 +1285,13 @@ fn record_probe_metrics(
                         .and_then(|t| t.as_str())
                         .unwrap_or("unknown");
 
-                    let start = result
-                        .get("data")
-                        .and_then(|d| d.get("startTimestamp"))
-                        .and_then(|t| t.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                    let end = result
-                        .get("data")
-                        .and_then(|d| d.get("endTimestamp"))
-                        .and_then(|t| t.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+                    let start = result_timestamp(result, "startTimestamp");
+                    let end = result_timestamp(result, "endTimestamp");
 
                     if let (Some(start), Some(end)) = (start, end) {
+                        if !is_new_run(recorded, rule_name, end) {
+                            continue;
+                        }
                         let duration = (end - start).num_milliseconds() as f64 / 1000.0;
                         observability.record_probe_duration(assertion_name, probe_type, duration);
                     }
@@ -1351,6 +1593,7 @@ mod tests {
             probe_image_pull_policy: "IfNotPresent".to_string(),
             probe_resources: None,
             policy_report_max_results: 100,
+            probe_start_deadline: Duration::from_secs(300),
         }
     }
 
@@ -1954,31 +2197,148 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn latest_finished_job_prefers_newer_failure_over_older_success() {
-        let jobs = [
-            finished_job("failed", "2026-01-01T00:01:00Z", "Failed"),
-            finished_job("passed", "2026-01-01T00:00:00Z", "Complete"),
-        ];
-        assert_eq!(latest_finished_job(&jobs).unwrap().name_any(), "failed");
+    fn unfinished_job(name: &str, created: &str) -> Job {
+        let mut job = finished_job(name, created, "Complete");
+        job.status =
+            Some(serde_json::from_value(serde_json::json!({"startTime": created})).unwrap());
+        job
     }
 
-    #[test]
-    fn latest_finished_job_prefers_newer_success_over_older_failure() {
-        let jobs = [
-            finished_job("failed", "2026-01-01T00:00:00Z", "Failed"),
-            finished_job("passed", "2026-01-01T00:01:00Z", "Complete"),
-        ];
-        assert_eq!(latest_finished_job(&jobs).unwrap().name_any(), "passed");
+    fn pod_in_phase(phase: &str, created: &str, extra_status: serde_json::Value) -> Pod {
+        let mut status = extra_status;
+        status["phase"] = serde_json::json!(phase);
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "p", "creationTimestamp": created},
+            "status": status,
+        }))
+        .unwrap()
     }
 
-    #[test]
-    fn latest_finished_job_ignores_running_and_deleted_jobs() {
-        let mut running = finished_job("running", "2026-01-01T00:02:00Z", "Complete");
-        running.status = None;
+    fn waiting_container(reason: &str) -> serde_json::Value {
+        serde_json::json!({"containerStatuses": [{
+            "name": "netcheck", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+            "state": {"waiting": {"reason": reason}},
+        }]})
+    }
+
+    /// Find the latest run at 01:00 with a start deadline of five minutes.
+    /// Every unfinished Job has the given pods.
+    async fn latest_run_at_one(jobs: Vec<Job>, pods: &[Pod]) -> (Option<String>, Option<Duration>) {
+        let jobs = newest_first(jobs);
+        let (run, recheck_after) = find_latest_run(
+            &jobs,
+            Duration::from_secs(300),
+            "2026-01-01T01:00:00Z".parse().unwrap(),
+            |_| async { Ok(pods.to_vec()) },
+        )
+        .await
+        .unwrap();
+        let run = run.map(|run| match run {
+            LatestRun::Finished(job) => format!("finished {}", job.name_any()),
+            LatestRun::NeverStarted {
+                job,
+                overdue_since,
+                message,
+            } => format!(
+                "{} overdue since {}: {message}",
+                job.name_any(),
+                overdue_since.format("%H:%M")
+            ),
+        });
+        (run, recheck_after)
+    }
+
+    #[tokio::test]
+    async fn latest_run_is_the_newest_finished_job() {
+        let old = "2026-01-01T00:00:00Z";
+        let new = "2026-01-01T00:01:00Z";
+        for (old_condition, new_condition) in [("Complete", "Failed"), ("Failed", "Complete")] {
+            let jobs = vec![
+                finished_job("old", old, old_condition),
+                finished_job("new", new, new_condition),
+            ];
+            let (run, _) = latest_run_at_one(jobs, &[]).await;
+            assert_eq!(run.unwrap(), "finished new");
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_run_ignores_running_and_deleted_jobs() {
+        let running = unfinished_job("running", "2026-01-01T00:02:00Z");
         let mut deleted = finished_job("deleted", "2026-01-01T00:01:00Z", "Complete");
         deleted.metadata.deletion_timestamp = deleted.metadata.creation_timestamp.clone();
-        assert!(latest_finished_job(&[running, deleted]).is_none());
+        let pod = pod_in_phase("Running", "2026-01-01T00:02:00Z", serde_json::json!({}));
+        assert_eq!(
+            latest_run_at_one(vec![running, deleted], &[pod]).await,
+            (None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_that_cannot_start_supersedes_an_older_pass() {
+        let passed = finished_job("passed", "2026-01-01T00:40:00Z", "Complete");
+        let stuck = unfinished_job("stuck", "2026-01-01T00:50:00Z");
+        let recent = unfinished_job("recent", "2026-01-01T00:58:00Z");
+
+        // The newest run still has time to start, the one before it does not.
+        let jobs = vec![passed.clone(), stuck, recent.clone()];
+        let (run, recheck_after) = latest_run_at_one(jobs, &[]).await;
+        assert_eq!(
+            run.unwrap(),
+            "stuck overdue since 00:55: Probe did not start within 300 seconds. \
+             No pod could be created. See the events of job stuck."
+        );
+        assert_eq!(recheck_after, Some(Duration::from_secs(181)));
+
+        let (run, recheck_after) = latest_run_at_one(vec![passed, recent], &[]).await;
+        assert_eq!(run.unwrap(), "finished passed");
+        assert_eq!(recheck_after, Some(Duration::from_secs(181)));
+    }
+
+    #[test]
+    fn waiting_to_start_explains_the_cause() {
+        let created = "2026-01-01T00:50:00Z";
+        let job = unfinished_job("job", created);
+        let cause = |status| {
+            waiting_to_start(&job, &[pod_in_phase("Pending", created, status)]).map(|(_, c)| c)
+        };
+        assert_eq!(
+            cause(waiting_container("ContainerCreating")).unwrap(),
+            "Waiting on ContainerCreating. See the events of pod p."
+        );
+        let unschedulable = serde_json::json!({"conditions": [
+            {"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}
+        ]});
+        assert_eq!(
+            cause(unschedulable).unwrap(),
+            "Waiting on Unschedulable. See the events of pod p."
+        );
+    }
+
+    #[test]
+    fn retried_and_suspended_jobs_are_not_waiting_to_start() {
+        let created = "2026-01-01T00:50:00Z";
+        let mut job = unfinished_job("job", created);
+        // Backing off after a crash
+        assert!(waiting_to_start(&job, &[failed_pod("p", serde_json::json!({}))]).is_none());
+        // The crashed pod has been removed
+        job.status.as_mut().unwrap().failed = Some(1);
+        assert!(waiting_to_start(&job, &[]).is_none());
+        // Suspended, for example by a queuing controller
+        job.status = Some(Default::default());
+        assert!(waiting_to_start(&job, &[]).is_none());
+    }
+
+    #[test]
+    fn status_for_probe_that_never_started_has_its_own_reason() {
+        let state = ProbeState::Failed {
+            summary: serde_json::json!({"error": 1}),
+            message: "stuck".to_string(),
+            execution: Execution::NeverStarted,
+        };
+        let (condition, _) = status_for_probe(&state);
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, "ProbeNotStarted");
     }
 
     #[test]
@@ -2054,6 +2414,7 @@ mod tests {
         let state = ProbeState::Failed {
             summary: serde_json::json!({"error": 1}),
             message: "crashed".to_string(),
+            execution: Execution::Ran,
         };
         let (condition, summary) = status_for_probe(&state);
         assert_eq!(condition.status, "False");

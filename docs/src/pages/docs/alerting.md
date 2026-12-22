@@ -6,6 +6,8 @@ description: Alerting with Netchecks and Kyverno Policy Reporter
 
 In this documentation, we'll cover how to set up alerting using Netchecks, Kyverno Policy Reporter, Prometheus, and Grafana.
 
+To also alert on checks that stopped running, use the operator's own [check metrics](/docs/check-metrics).
+
 ---
 
 ## Prerequisites

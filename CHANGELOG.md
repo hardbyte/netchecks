@@ -28,6 +28,13 @@
 - A `NetworkAssertion` whose probe crashed now has the status reason `ProbeFailed` instead of staying `Progressing`. While the Job is being retried, the status message describes the last failure ([#42](https://github.com/hardbyte/netchecks/issues/42)).
 - `status.summary` no longer keeps counts from earlier runs, such as `{"pass": 1, "fail": 1}` for a single rule that went from passing to failing.
 - `spec.template.spec.runtimeClassName` is applied to probe pods, so probes can run under the same runtime as the workload they stand in for, such as gVisor or Kata Containers. It was ignored before.
+- **Metrics for the latest result and freshness of each check** ([#355](https://github.com/hardbyte/netchecks/issues/355)). `netchecks_check_status`, `netchecks_check_last_run_timestamp_seconds`, `netchecks_check_last_success_timestamp_seconds` and `netchecks_check_last_duration_seconds` tell a failing check from one that stopped running. They cover scheduled assertions, are exported over OTLP like the existing metrics, and are read from the new `status.checks` field, so they survive operator restarts.
+- **A probe that can't start is reported as `error`**, with the status reason `ProbeNotStarted`. Before, a missing Secret or runtime class left the previous result in place. The limit is 5 minutes, or the new Helm value `probeConfig.startDeadlineSeconds`. If the probe starts later, its result replaces the error.
+- `netchecks_probe_duration_seconds` counts each run once. It used to count the latest run again on every reconcile, so its sample count drops after the upgrade.
+
+### Helm Chart
+
+- New value `probeConfig.startDeadlineSeconds` (default `300`). Chart version bumped to **0.6.0**.
 
 ## 0.11.0
 

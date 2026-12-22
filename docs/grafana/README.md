@@ -59,7 +59,13 @@ sed 's/DS_PROMETHEUS/<your-uid>/g' alerts/netchecks-alerts.yaml > netchecks-aler
 | `netchecks_reconcile_inflight` | Gauge | — | In-flight reconciliations |
 | `netchecks_assertions_total` | Counter | `name` | NetworkAssertions processed (per name) |
 | `netchecks_policy_reports_updated_total` | Counter | — | PolicyReport upsert count |
-| `netchecks_probe_duration_seconds` | Histogram (s) | `name, type` | Time spent running probe Jobs |
+| `netchecks_probe_duration_seconds` | Histogram (s) | `name, type` | Time spent running each check |
+| `netchecks_check_status` | Gauge | `assertion_namespace, name, rule, status` | 1 for the current status of a scheduled check, 0 for the others |
+| `netchecks_check_last_run_timestamp_seconds` | Gauge | `assertion_namespace, name, rule` | When the check's probe last ran |
+| `netchecks_check_last_success_timestamp_seconds` | Gauge | `assertion_namespace, name, rule` | When the check last passed |
+| `netchecks_check_last_duration_seconds` | Gauge | `assertion_namespace, name, rule` | How long the check took in its last run |
+
+The `netchecks_check_*` metrics describe the checks, the others describe the operator. See [Check metrics](https://netchecks.io/docs/check-metrics) for example queries and for how restarts, missed runs and deletions affect them.
 
 All series also carry the resource attributes `service_name=netchecks-operator` and `service_version=<chart appVersion>`.
 

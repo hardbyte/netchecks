@@ -19,7 +19,7 @@ path = "src/main.rs"
 # Kubernetes
 kube = { version = "4", features = ["runtime", "derive", "client", "unstable-runtime"] }
 k8s-openapi = { version = "0.28", features = ["latest", "schemars"] }
-schemars = "1"
+schemars = { version = "1", features = ["chrono04"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

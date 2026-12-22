@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,72 @@ pub struct NetworkAssertionStatus {
     /// Summary of the latest probe results (pass/fail/warn/error/skip counts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<serde_json::Value>,
+
+    /// Latest outcome of each rule, and when it last ran and succeeded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckStatus>,
+}
+
+/// Latest known outcome of a rule.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckStatus {
+    /// Name of the rule.
+    pub name: String,
+
+    /// Result of the latest run.
+    pub result: CheckResult,
+
+    /// When the probe last ran. Unchanged by a probe that never started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_time: Option<DateTime<Utc>>,
+
+    /// When the rule last passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_time: Option<DateTime<Utc>>,
+
+    /// How long the check took in its last run. Absent if the probe crashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_duration_seconds: Option<f64>,
+}
+
+impl CheckStatus {
+    pub fn never_completed(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            result: CheckResult::Unknown,
+            last_run_time: None,
+            last_success_time: None,
+            last_duration_seconds: None,
+        }
+    }
+}
+
+/// Outcome of a rule, ordered from best to worst.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckResult {
+    Pass,
+    /// The rule has never completed.
+    Unknown,
+    /// The check was inconclusive, or its probe crashed or never started.
+    Error,
+    Fail,
+}
+
+impl CheckResult {
+    pub const ALL: [Self; 4] = [Self::Pass, Self::Fail, Self::Error, Self::Unknown];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Error => "error",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// A Kubernetes-style status condition.

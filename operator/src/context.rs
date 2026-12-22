@@ -1,5 +1,7 @@
 //! Shared operator context — configuration, Kubernetes client, and observability.
 
+use std::time::Duration;
+
 use k8s_openapi::api::core::v1::ResourceRequirements;
 use kube::discovery::ApiResource;
 use tokio::sync::OnceCell;
@@ -92,6 +94,8 @@ pub struct OperatorConfig {
     pub probe_resources: Option<ResourceRequirements>,
     /// Maximum number of results stored in a PolicyReport.
     pub policy_report_max_results: usize,
+    /// How long a probe pod may take to start before the run is reported as an error.
+    pub probe_start_deadline: Duration,
 }
 
 impl OperatorConfig {
@@ -109,6 +113,12 @@ impl OperatorConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1000),
+            probe_start_deadline: Duration::from_secs(
+                std::env::var("PROBE_START_DEADLINE_SECONDS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(300),
+            ),
         }
     }
 }

@@ -52,8 +52,8 @@ spec:
 ```
 
 The [RuntimeClass](https://kubernetes.io/docs/concepts/containers/runtime-class/) must already exist in
-the cluster. If it doesn't, Kubernetes rejects the probe pod and no new result is written, so a
-`PolicyReport` from an earlier run stays as it was. Check for `FailedCreate` events on the probe's Job.
+the cluster. If it doesn't, Kubernetes rejects the probe pod, and after 5 minutes every rule is reported
+as `error`. Check for `FailedCreate` events on the probe's Job.
 
 If the sandbox nodes are tainted, add the toleration to the RuntimeClass under `scheduling.tolerations`.
 Kubernetes applies it to every pod that uses the class.
