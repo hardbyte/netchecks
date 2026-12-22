@@ -8,7 +8,11 @@ from cel import cel
 logger = logging.getLogger("netcheck.validation")
 
 
-def evaluate_cel_with_context(context: dict, validation_rule: str):
+class NetcheckConfigError(ValueError):
+    """The check configuration is invalid. Messages must not contain resolved context values."""
+
+
+def evaluate_cel_with_context(context: dict, validation_rule: str, strict: bool = False):
     """
     Evaluates a Common Expression Language (CEL) validation rule with a given context.
 
@@ -21,6 +25,7 @@ def evaluate_cel_with_context(context: dict, validation_rule: str):
         context: A dictionary representing the context in which the validation rule
             is evaluated. The context should be in a format that can be converted to CEL.
         validation_rule: A CEL validation rule to be evaluated.
+        strict: Raise evaluation errors (e.g. a missing key) instead of returning False.
 
     Returns:
         Any: The result of the CEL expression evaluation. If the evaluation fails due to a
@@ -53,6 +58,8 @@ def evaluate_cel_with_context(context: dict, validation_rule: str):
         else:
             # Execution errors (type mismatches, etc.) indicate validation failure
             # These can happen with valid expressions that fail at runtime
+            if strict:
+                raise
             logger.debug(f"CEL execution failed: {e}")
             return False
     except (RuntimeError, LookupError, TypeError) as e:
@@ -63,6 +70,8 @@ def evaluate_cel_with_context(context: dict, validation_rule: str):
         #     instead of a RuntimeError
         #   - TypeError: no overload for the operand types (cel >= 0.8), e.g. `value > 100`
         #     where `value` is a string
+        if strict:
+            raise
         logger.debug(f"CEL evaluation failed: {e}")
         return False
 

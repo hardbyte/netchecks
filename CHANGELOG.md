@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### CLI
+
+- **JSON request bodies** for HTTP checks ([#352](https://github.com/hardbyte/netchecks/issues/352)): set `json` on an HTTP rule in the CLI configuration or a `NetworkAssertion`, or pass `--json` to `netcheck http`. Templates in the body keep their types, so numbers, booleans, nulls, objects and arrays are sent as such.
+- The request body, and the response to a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
+- **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead.
+
 ## 0.11.0
 
 ### Helm Chart

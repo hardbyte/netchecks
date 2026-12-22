@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 from enum import Enum
 
@@ -13,6 +14,8 @@ urllib3.disable_warnings()
 
 import requests
 from requests.adapters import HTTPAdapter
+
+from netcheck.validation import NetcheckConfigError
 
 
 class _SourceAddressAdapter(HTTPAdapter):
@@ -53,6 +56,46 @@ class NetcheckHttpMethod(str, Enum):
     delete = "delete"
 
 
+# None can't mark an absent body because null is a valid JSON document.
+NO_JSON_BODY = object()
+JSON_BODY_METHODS = ("post", "put", "patch")
+
+
+def encode_json_body(method: str, headers: dict[str, str] | None, json_body) -> bytes:
+    """
+    Serialize a JSON request body, checking that the method and headers are compatible with it.
+
+    Raises:
+        NetcheckConfigError: If the request can't carry this body.
+    """
+    if method.lower() not in JSON_BODY_METHODS:
+        raise NetcheckConfigError("A 'json' request body requires the method to be post, put or patch")
+
+    for name, value in (headers or {}).items():
+        if name.lower() == "content-type":
+            media_type = str(value).split(";")[0].strip().lower()
+            if media_type != "application/json" and not media_type.endswith("+json"):
+                raise NetcheckConfigError("A 'json' request body conflicts with the rule's non-JSON Content-Type header")
+
+    try:
+        return json.dumps(json_body, allow_nan=False).encode()
+    except (TypeError, ValueError):
+        raise NetcheckConfigError("The 'json' request body contains a value that JSON can't represent") from None
+
+
+def validate_http_rule(rule: dict):
+    """
+    Check the request body options of an HTTP rule without sending anything.
+
+    Raises:
+        NetcheckConfigError: If the options are unsupported.
+    """
+    if "body" in rule:
+        raise NetcheckConfigError("HTTP rules don't support 'body'. Use 'json' to send a JSON request body")
+    if "json" in rule:
+        encode_json_body(rule.get("method", "get"), rule.get("headers"), rule["json"])
+
+
 def http_request_check(
     url,
     method: NetcheckHttpMethod = "get",
@@ -60,9 +103,15 @@ def http_request_check(
     timeout=5,
     verify: bool = True,
     source_ip: str | None = None,
+    json_body=NO_JSON_BODY,
 ):
     if headers is None:
         headers = {}
+    encoded_body = None
+    if json_body is not NO_JSON_BODY:
+        encoded_body = encode_json_body(method, headers, json_body)
+        if not any(name.lower() == "content-type" for name in headers):
+            headers["Content-Type"] = "application/json"
     if "User-Agent" not in headers:
         headers["User-Agent"] = "netcheck"
 
@@ -77,6 +126,8 @@ def http_request_check(
     }
     if source_ip is not None:
         test_spec["source-ip"] = source_ip
+    if encoded_body is not None:
+        test_spec["json"] = json_body
 
     result_data = {
         "startTimestamp": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -90,6 +141,9 @@ def http_request_check(
         "verify": test_spec["verify-tls-cert"],
         "headers": test_spec["headers"],
     }
+
+    if encoded_body is not None:
+        requests_kwargs["data"] = encoded_body
 
     session = requests.Session()
     if source_ip is not None:

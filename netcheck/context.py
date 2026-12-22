@@ -2,7 +2,7 @@ import logging
 import os
 import re
 
-from netcheck.validation import evaluate_cel_with_context
+from netcheck.validation import NetcheckConfigError, evaluate_cel_with_context
 
 logger = logging.getLogger("netcheck.context")
 
@@ -72,6 +72,46 @@ def replace_template(original: dict, evaluation_context: dict):
         result[k] = v
 
     return result
+
+
+def _evaluate_json_template(template: str, evaluation_context: dict):
+    try:
+        return evaluate_cel_with_context(evaluation_context, template, strict=True)
+    except (ValueError, RuntimeError, LookupError, TypeError):
+        # The underlying error can quote context values, so report only the expression.
+        raise NetcheckConfigError(f"Could not evaluate template '{{{{ {template} }}}}' in a JSON request body") from None
+
+
+def _replace_json_string(s: str, evaluation_context: dict):
+    matches = list(TEMPLATE_REGEX.finditer(s))
+    if len(matches) == 1 and matches[0].group(0) == s:
+        return _evaluate_json_template(matches[0].group(1).strip(), evaluation_context)
+    return TEMPLATE_REGEX.sub(lambda m: str(_evaluate_json_template(m.group(1).strip(), evaluation_context)), s)
+
+
+def replace_json_template(value, evaluation_context: dict):
+    """
+    Return a copy of a JSON value with all templates replaced, at any depth.
+
+    Unlike `replace_template`, a string that is exactly one template keeps the type of its result,
+    so `"{{ ctx.count }}"` becomes a number. Templates embedded in a longer string, or used in
+    object keys, are converted to strings.
+
+    Raises:
+        NetcheckConfigError: If a template can't be evaluated, e.g. because a context key is missing.
+    """
+    if isinstance(value, dict):
+        return {
+            TEMPLATE_REGEX.sub(
+                lambda m: str(_evaluate_json_template(m.group(1).strip(), evaluation_context)), k
+            ): replace_json_template(v, evaluation_context)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [replace_json_template(v, evaluation_context) for v in value]
+    if isinstance(value, str):
+        return _replace_json_string(value, evaluation_context)
+    return value
 
 
 class LazyFileLoadingDict(dict):
