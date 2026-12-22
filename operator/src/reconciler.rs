@@ -2324,7 +2324,7 @@ mod tests {
         // The crashed pod has been removed
         job.status.as_mut().unwrap().failed = Some(1);
         assert!(waiting_to_start(&job, &[]).is_none());
-        // Suspended, for example by a queueing controller
+        // Suspended, for example by a queuing controller
         job.status = Some(Default::default());
         assert!(waiting_to_start(&job, &[]).is_none());
     }
