@@ -94,6 +94,9 @@ operator:
 
 probeConfig:
 
+  # How long a probe pod may take to start before its rules are reported as `error`
+  startDeadlineSeconds: 300
+
   image:
     repository: ghcr.io/hardbyte/netchecks
     pullPolicy: IfNotPresent

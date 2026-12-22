@@ -7,12 +7,12 @@ def kubectl(command):
     return subprocess.run(f"kubectl {command}", shell=True, check=True, capture_output=True).stdout
 
 
-def wait_for_reason(namespace, reason, timeout=60):
+def wait_for_reason(namespace, reason, name="crashing-probe", timeout=60):
     """Wait until the assertion's status condition has the given reason, then return the status."""
     deadline = time.monotonic() + timeout
     status = {}
     while time.monotonic() < deadline:
-        assertion = json.loads(kubectl(f"get networkassertion/crashing-probe -n {namespace} -o json"))
+        assertion = json.loads(kubectl(f"get networkassertion/{name} -n {namespace} -o json"))
         status = assertion.get("status", {})
         current = status.get("observedGeneration") == assertion["metadata"]["generation"]
         if current and status["conditions"][0]["reason"] == reason:
@@ -21,8 +21,8 @@ def wait_for_reason(namespace, reason, timeout=60):
     raise AssertionError(f"assertion did not reach {reason}, last status: {status}")
 
 
-def get_report(namespace):
-    return json.loads(kubectl(f"get policyreport/crashing-probe -n {namespace} -o json"))
+def get_report(namespace, name="crashing-probe"):
+    return json.loads(kubectl(f"get policyreport/{name} -n {namespace} -o json"))
 
 
 def test_crashed_probe_replaces_earlier_pass(netchecks, k8s_namespace, test_file_path):
@@ -51,6 +51,9 @@ def test_crashed_probe_replaces_earlier_pass(netchecks, k8s_namespace, test_file
     status = wait_for_reason(k8s_namespace, "ProbeFailed")
     assert status["conditions"][0]["status"] == "False"
     assert status["summary"] == {"error": 1}
+    [check] = status["checks"]
+    assert check["result"] == "error"
+    assert check["lastRunTime"] > check["lastSuccessTime"]
 
     report = get_report(k8s_namespace)
     assert report["summary"] == {"error": 1}
@@ -66,3 +69,25 @@ def test_crashed_probe_replaces_earlier_pass(netchecks, k8s_namespace, test_file
     assert get_report(k8s_namespace)["summary"] == {"pass": 1}
 
     kubectl(f"delete -n {k8s_namespace} -f {valid_manifest} --timeout=30s")
+
+
+def test_probe_that_cannot_start_is_an_error_until_it_starts(netchecks, k8s_namespace, test_file_path):
+    manifest = test_file_path("missing-secret.yaml")
+
+    kubectl(f"apply -n {k8s_namespace} -f {manifest}")
+    # The operator is installed with a start deadline of 60 seconds
+    status = wait_for_reason(k8s_namespace, "ProbeNotStarted", name="missing-secret", timeout=120)
+    assert status["summary"] == {"error": 1}
+    assert status["checks"] == [{"name": "k8s-api", "result": "error"}]
+    assert get_report(k8s_namespace, "missing-secret")["summary"] == {"error": 1}
+
+    # The waiting probe starts once its Secret exists. The kubelet retries the mount every 2 minutes at most.
+    kubectl(f"create secret generic missing-secret -n {k8s_namespace} --from-literal=key=value")
+    status = wait_for_reason(k8s_namespace, "ProbeComplete", name="missing-secret", timeout=180)
+    assert status["summary"] == {"pass": 1}
+    [check] = status["checks"]
+    assert check["result"] == "pass"
+    assert check["lastRunTime"] == check["lastSuccessTime"]
+    assert get_report(k8s_namespace, "missing-secret")["summary"] == {"pass": 1}
+
+    kubectl(f"delete -n {k8s_namespace} -f {manifest} --timeout=30s")

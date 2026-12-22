@@ -3,6 +3,7 @@
 //! Watches `NetworkAssertion` custom resources and reconciles them into
 //! probe Jobs (or CronJobs), then collects results into PolicyReports.
 
+pub mod checks;
 pub mod context;
 pub mod crd;
 pub mod observability;

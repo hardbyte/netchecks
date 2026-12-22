@@ -11,6 +11,7 @@ use kube::runtime::{watcher, Controller};
 use kube::{Api, Client};
 use tracing::info;
 
+use netchecks_operator::checks::scheduled_checks;
 use netchecks_operator::context::{OperatorConfig, OperatorContext};
 use netchecks_operator::crd::NetworkAssertion;
 use netchecks_operator::observability::{serve_health, OperatorObservability};
@@ -82,7 +83,17 @@ async fn main() -> anyhow::Result<()> {
     info!("starting controller");
     observability.mark_ready();
 
-    Controller::new(network_assertions, watcher::Config::default())
+    let controller = Controller::new(network_assertions, watcher::Config::default());
+    let assertions = controller.store();
+    observability.observe_checks(move || {
+        assertions
+            .state()
+            .iter()
+            .flat_map(|na| scheduled_checks(na))
+            .collect()
+    });
+
+    controller
         // Re-reconcile when owned Jobs change (e.g. when a probe Job completes).
         .owns(jobs, watcher::Config::default())
         // Re-reconcile when owned CronJobs change (e.g. when a scheduled Job
