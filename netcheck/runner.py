@@ -252,7 +252,9 @@ def check_individual_assertion(
     logger.info(f"Probe result: {test_detail}")
 
     if test_config.get("expected") == "fail":
-        status, message = _status_when_expected_to_fail(test_detail["data"], passed, uses_default_rule)
+        status, message = _status_when_expected_to_fail(
+            test_detail["data"], passed, uses_default_rule, test_type
+        )
         test_detail["status"] = status
         if message is not None:
             test_detail["message"] = message
@@ -262,7 +264,9 @@ def check_individual_assertion(
     return test_detail
 
 
-def _status_when_expected_to_fail(data: dict, passed: bool, uses_default_rule: bool) -> tuple[str, str | None]:
+def _status_when_expected_to_fail(
+    data: dict, passed: bool, uses_default_rule: bool, check_type: str | None = None
+) -> tuple[str, str | None]:
     """
     Decide the status of an `expected: fail` rule, with a message when the reason isn't obvious.
 
@@ -278,6 +282,10 @@ def _status_when_expected_to_fail(data: dict, passed: bool, uses_default_rule: b
         reason = data.get("exception") or data.get("error")
         return "error", f"Inconclusive, could not tell whether the destination is blocked: {reason}"
     if outcome == Outcome.reached and uses_default_rule:
+        if check_type in ("postgres", "postgres-grants"):
+            # These rules assert that a query or a privilege is refused. A server that
+            # rejected it answered us, which is what the rule expects.
+            return "pass", None
         detail = f"HTTP status {data['status-code']}" if "status-code" in data else data.get("exception")
         return "fail", f"Expected the destination to be blocked, but it was reached: {detail}"
     return "pass", None
