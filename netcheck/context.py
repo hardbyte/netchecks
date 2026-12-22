@@ -1,13 +1,16 @@
+import json
 import logging
 import os
 import re
 
-from netcheck.validation import evaluate_cel_with_context
+from netcheck.validation import NetcheckConfigError, evaluate_cel_with_context
 
 logger = logging.getLogger("netcheck.context")
 
 # Regular expression to match and capture the content inside '{{' and '}}'
 TEMPLATE_REGEX = re.compile(r"\{\{(.*?)\}\}")
+# JSON bodies also accept templates that span lines, which would otherwise be sent as literal text
+JSON_TEMPLATE_REGEX = re.compile(TEMPLATE_REGEX.pattern, re.DOTALL)
 
 
 def evaluate_template(template: str, context: dict) -> str:
@@ -72,6 +75,58 @@ def replace_template(original: dict, evaluation_context: dict):
         result[k] = v
 
     return result
+
+
+def _evaluate_json_template(template: str, evaluation_context: dict):
+    try:
+        return evaluate_cel_with_context(evaluation_context, template, strict=True)
+    except (ValueError, RuntimeError, LookupError, TypeError, ArithmeticError):
+        # The underlying error can quote context values, so report only the expression.
+        raise NetcheckConfigError(f"Could not evaluate template '{{{{ {template} }}}}' in a JSON request body") from None
+
+
+def _interpolate_json_templates(s: str, evaluation_context: dict) -> str:
+    def render(match: re.Match) -> str:
+        value = _evaluate_json_template(match.group(1).strip(), evaluation_context)
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except TypeError:
+            # Such as a CEL timestamp, which has no JSON form
+            return str(value)
+
+    return JSON_TEMPLATE_REGEX.sub(render, s)
+
+
+def _replace_json_string(s: str, evaluation_context: dict):
+    matches = list(JSON_TEMPLATE_REGEX.finditer(s))
+    if len(matches) == 1 and matches[0].group(0) == s:
+        return _evaluate_json_template(matches[0].group(1).strip(), evaluation_context)
+    return _interpolate_json_templates(s, evaluation_context)
+
+
+def replace_json_template(value, evaluation_context: dict):
+    """
+    Return a copy of a JSON value with all templates replaced, at any depth.
+
+    Unlike `replace_template`, a string that is exactly one template keeps the type of its result,
+    so `"{{ ctx.count }}"` becomes a number. Templates embedded in a longer string, or used in
+    object keys, are inserted as text, with values other than strings formatted as JSON.
+
+    Raises:
+        NetcheckConfigError: If a template can't be evaluated, e.g. because a context key is missing.
+    """
+    if isinstance(value, dict):
+        return {
+            _interpolate_json_templates(k, evaluation_context): replace_json_template(v, evaluation_context)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [replace_json_template(v, evaluation_context) for v in value]
+    if isinstance(value, str):
+        return _replace_json_string(value, evaluation_context)
+    return value
 
 
 class LazyFileLoadingDict(dict):

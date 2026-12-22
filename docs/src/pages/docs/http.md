@@ -71,6 +71,62 @@ spec:
         pattern: "parse_json(data.body).headers['X-Netcheck-Header'] == 'secret'"
 ```
 
+## JSON Request Body
+
+Set `json` to send a JSON document with a `post`, `put` or `patch` request. Netchecks sends it with
+`Content-Type: application/json`, unless the rule sets another JSON content type such as
+`application/merge-patch+json`.
+
+```yaml
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: http-json-example
+  namespace: default
+spec:
+  context:
+    - name: api
+      secret:
+        name: api-credentials
+    - name: settings
+      inline:
+        retries: 3
+  rules:
+    - name: create-item
+      type: http
+      method: post
+      url: https://api.example.com/items
+      json:
+        token: "{{ api.TOKEN }}"
+        retries: "{{ settings.retries }}"
+        tags: ["synthetic"]
+      expected: pass
+      validate:
+        message: The API should accept a new item.
+```
+
+A value that is exactly one [template](/docs/external-data) keeps its type, so `retries` is sent as the number `3`.
+Values from Secrets and ConfigMaps are strings. Use `parse_json` to convert them, for example
+`"{{ parse_json(api.LIMITS) }}"`. In a longer string such as `"item-{{ settings.retries }}"` the value is inserted as
+text. The run fails with a configuration error if a template in the body
+can't be evaluated.
+
+The request body and the response headers and body are redacted from the report, because a response can repeat
+what was sent. So are the details of an error that follows a response.
+Validation patterns can still use `spec.json` and `data.body`. See [Redaction](/docs/external-data#redaction).
+The body is also stored in the NetworkAssertion and its ConfigMap, so take sensitive values from a Secret.
+
+{% callout title="Redirects" type="warning" %}
+Netchecks follows redirects. After a `301`, `302` or `303` response to a `post`, the next request is usually a `get`
+without the body, and the rule validates that final response. After a `307` or `308` the body is sent again, even
+to a different host.
+{% /callout %}
+
+{% callout title="Null values" type="warning" %}
+Client-side `kubectl apply` removes null fields from a resource, so they never reach the probe. Use
+`kubectl create`, or take the value from a template such as `"{{ null }}"`.
+{% /callout %}
+
 ## Policy Report
 
 After the `NetworkAssertion` has been applied, a `CronJob` will be created in the `default` namespace to run the test every 10 minutes. The `CronJob` will create a `Pod` that runs the test and then a `PolicyReport` resource with the same name as the `NetworkAssertion` will be created in the same namespace. An example `PolicyReport` created by Netchecks is shown below:

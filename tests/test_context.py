@@ -1,11 +1,18 @@
 """Unit tests for context loading and LazyFileLoadingDict."""
 
+import copy
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from netcheck.context import LazyFileLoadingDict, replace_template, replace_template_in_string
+from netcheck.context import (
+    LazyFileLoadingDict,
+    replace_json_template,
+    replace_template,
+    replace_template_in_string,
+)
+from netcheck.validation import NetcheckConfigError
 
 
 class TestLazyFileLoadingDict:
@@ -152,3 +159,44 @@ class TestTemplateReplacement:
         result = replace_template(config, context)
 
         assert result["items"] == ["test", "static", "test"]
+
+
+JSON_CONTEXT = {"ctx": {"n": 7, "f": 1.5, "yes": True, "nil": None, "obj": {"a": [1, None]}, "s": "text", "j": '{"k": 2}'}}
+
+
+class TestJsonTemplateReplacement:
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ("{{ ctx.n }}", 7),
+            ("{{ ctx.f }}", 1.5),
+            ("{{ ctx.yes }}", True),
+            ("{{ null }}", None),
+            ("{{ ctx.nil }}", None),
+            ("{{ ctx.obj }}", {"a": [1, None]}),
+            ("{{ ctx.s }}", "text"),
+            ("{{ parse_json(ctx.j) }}", {"k": 2}),
+            ("id-{{ ctx.n }}", "id-7"),
+            ("{{ ctx.n }}{{ ctx.s }}", "7text"),
+            ("{{ ctx.yes }}-{{ ctx.nil }}-{{ ctx.obj }}", 'true-null-{"a": [1, null]}'),
+            ("{{\n  ctx.n\n}}", 7),
+        ],
+    )
+    def test_types(self, template, expected):
+        result = replace_json_template(template, JSON_CONTEXT)
+        assert result == expected
+        assert type(result) is type(expected)
+
+    def test_nested_values_and_keys(self):
+        body = {"{{ ctx.s }}": [["{{ ctx.n }}", None], {"x": "{{ ctx.yes }}"}], "literal": [1, False, None, 2.5, {}]}
+        original = copy.deepcopy(body)
+
+        result = replace_json_template(body, JSON_CONTEXT)
+
+        assert result == {"text": [[7, None], {"x": True}], "literal": [1, False, None, 2.5, {}]}
+        assert body == original
+
+    @pytest.mark.parametrize("template", ["{{ ctx.missing }}", "id-{{ missing.key }}", "{{ ctx. }}", "{{ ctx.n / 0 }}", "{{ parse_json(ctx.s) }}"])
+    def test_unresolvable_template_is_an_error(self, template):
+        with pytest.raises(NetcheckConfigError, match="Could not evaluate template"):
+            replace_json_template({"a": template}, JSON_CONTEXT)

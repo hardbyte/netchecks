@@ -3,7 +3,12 @@ import json
 import logging
 
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE, dns_lookup_check
-from netcheck.checks.http import DEFAULT_HTTP_VALIDATION_RULE, http_request_check
+from netcheck.checks.http import (
+    DEFAULT_HTTP_VALIDATION_RULE,
+    NO_JSON_BODY,
+    http_request_check,
+    validate_http_rule,
+)
 from netcheck.checks.internal import internal_check
 from netcheck.checks.outcome import Outcome
 from netcheck.checks.postgres import (
@@ -13,8 +18,8 @@ from netcheck.checks.postgres import (
     postgres_query_check,
 )
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE, tcp_check
-from netcheck.context import LazyFileLoadingDict, replace_template
-from netcheck.validation import evaluate_cel_with_context
+from netcheck.context import LazyFileLoadingDict, replace_json_template, replace_template
+from netcheck.validation import NetcheckConfigError, evaluate_cel_with_context
 from netcheck.version import NETCHECK_VERSION, OUTPUT_JSON_VERSION
 
 logger = logging.getLogger("netcheck.runner")
@@ -59,8 +64,29 @@ def run_from_config(
         else:
             logger.warning(f"Unknown context type '{c['type']}'")
 
+    # JSON request bodies keep the types of their templated values, so they are rendered separately.
+    # This happens first because replace_template modifies lists in place.
+    json_bodies = {
+        (i, j): replace_json_template(rule["json"], context)
+        for i, assertion in enumerate(netchecks_config["assertions"])
+        for j, rule in enumerate(assertion["rules"])
+        if rule.get("type") == "http" and "json" in rule
+    }
+
     # Replace any template strings in the config
     netchecks_config = replace_template(netchecks_config, context)
+    for (i, j), body in json_bodies.items():
+        netchecks_config["assertions"][i]["rules"][j]["json"] = body
+
+    # Reject invalid rules before any check runs, since a request may have side effects
+    for assertion in netchecks_config["assertions"]:
+        for rule in assertion["rules"]:
+            if rule["type"] == "http":
+                try:
+                    validate_http_rule(rule)
+                except NetcheckConfigError as e:
+                    rule_name = rule.get("name", "unnamed")
+                    raise NetcheckConfigError(f"Assertion '{assertion['name']}', rule '{rule_name}': {e}") from None
 
     # Run each test
     for assertion in netchecks_config["assertions"]:
@@ -92,7 +118,17 @@ def check_individual_assertion(
     validation_context=None,
     verbose=False,
     include_context=False,
+    include_payload: bool | None = None,
 ):
+    """
+    Run one check and validate its result.
+
+    `include_payload` controls whether a JSON request body, and the response to it, appear in the
+    result. It defaults to `include_context`.
+    """
+    if include_payload is None:
+        include_payload = include_context
+
     match test_type:
         case "dns":
             if verbose:
@@ -113,6 +149,7 @@ def check_individual_assertion(
                 timeout=test_config.get("timeout"),
                 verify=test_config.get("verify-tls-cert", True),
                 source_ip=test_config.get("source-ip"),
+                json_body=test_config.get("json", NO_JSON_BODY),
             )
         case "tcp":
             if verbose:
@@ -180,7 +217,6 @@ def check_individual_assertion(
     test_detail["spec"]["pattern"] = validation_rule
 
     logger.info(f"Validating probe result with rule: {validation_rule}")
-    logger.info(f"Probe result: {test_detail}")
     if validation_context is not None:
         if "data" in validation_context or "spec" in validation_context:
             raise ValueError("validation_context cannot contain a 'data' or 'spec' key")
@@ -201,6 +237,19 @@ def check_individual_assertion(
                 test_detail["spec"][field] = "REDACTED"
             if field in test_detail["data"]:
                 test_detail["data"][field] = "REDACTED"
+
+    # A response can echo the request body, so both are redacted together
+    if not include_payload and "json" in test_detail["spec"]:
+        test_detail["spec"]["json"] = "REDACTED"
+        data = test_detail["data"]
+        for field in ("headers", "body"):
+            if field in data:
+                data[field] = "REDACTED"
+        # Once a server has responded, the error can quote its reason phrase or a redirect URL
+        if "exception" in data and data.get("outcome") == Outcome.reached:
+            data["exception"] = f"{data['exception-type']} (details REDACTED)"
+
+    logger.info(f"Probe result: {test_detail}")
 
     if test_config.get("expected") == "fail":
         status, message = _status_when_expected_to_fail(test_detail["data"], passed, uses_default_rule)

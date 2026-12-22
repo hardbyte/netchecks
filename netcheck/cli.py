@@ -12,6 +12,7 @@ from netcheck.checks.http import NetcheckHttpMethod
 from netcheck.checks.postgres import DEFAULT_POSTGRES_VALIDATION_RULE
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE
 from netcheck.runner import check_individual_assertion, run_from_config
+from netcheck.validation import NetcheckConfigError
 from netcheck.version import NETCHECK_VERSION
 
 app = typer.Typer(no_args_is_help=True)
@@ -40,6 +41,11 @@ def show_version(value: bool = True):
     if value:
         typer.echo(f"Netcheck version {NETCHECK_VERSION}")
         raise typer.Exit()
+
+
+def exit_for_config_error(error: NetcheckConfigError):
+    err_console.print(f"Invalid configuration: {error}", markup=False)
+    raise typer.Exit(code=1)
 
 
 @app.callback()
@@ -74,7 +80,10 @@ def run(
         data = json.load(f)
 
     # TODO: Validate the config format once stable
-    overall_results = run_from_config(data, err_console, verbose, disable_redaction)
+    try:
+        overall_results = run_from_config(data, err_console, verbose, disable_redaction)
+    except NetcheckConfigError as e:
+        exit_for_config_error(e)
 
     if not verbose:
         # Unless we are in verbose mode we strip the context from
@@ -99,10 +108,16 @@ def http(
     headers: list[str] | None = typer.Option(
         None, "-h", "--header", help="Headers to send with request. Format: 'key:value'"
     ),
+    json_body: str | None = typer.Option(
+        None, "--json", help="JSON document to send as the request body. Requires the post, put or patch method"
+    ),
     source_ip: str | None = typer.Option(
         None,
         "--source-ip",
         help="Local IP address to bind outgoing connections to (must exist on a local interface)",
+    ),
+    disable_redaction: bool = typer.Option(
+        False, "--disable-redaction", is_flag=True, help="Show the JSON request body and the response to it"
     ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
 ):
@@ -123,19 +138,31 @@ def http(
     }
     if source_ip is not None:
         test_config["source-ip"] = source_ip
+    if json_body is not None:
+        try:
+            test_config["json"] = json.loads(json_body)
+        except json.JSONDecodeError:
+            raise typer.BadParameter("must be a valid JSON document", param_hint="--json") from None
 
     if verbose:
+        safe_config = dict(test_config)
+        if "json" in safe_config and not disable_redaction:
+            safe_config["json"] = "REDACTED"
         err_console.print("Netcheck http configuration:")
-        err_console.print_json(data=test_config)
+        err_console.print_json(data=safe_config)
 
-    result = check_individual_assertion(
-        NetcheckTestType.http,
-        test_config,
-        err_console,
-        validation_rule,
-        verbose=verbose,
-        include_context=True,
-    )
+    try:
+        result = check_individual_assertion(
+            NetcheckTestType.http,
+            test_config,
+            err_console,
+            validation_rule,
+            verbose=verbose,
+            include_context=True,
+            include_payload=disable_redaction,
+        )
+    except NetcheckConfigError as e:
+        exit_for_config_error(e)
 
     output_result(result, should_fail, verbose)
 
