@@ -1,0 +1,12 @@
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: crashing-probe
+  annotations:
+    description: The same assertion as crashing-probe.yaml with a valid rule type
+spec:
+  rules:
+    - name: k8s-api
+      type: tcp
+      host: kubernetes.default.svc
+      port: 443
