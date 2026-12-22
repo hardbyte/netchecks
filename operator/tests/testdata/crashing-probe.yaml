@@ -1,0 +1,12 @@
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: crashing-probe
+  annotations:
+    description: The unknown rule type makes the probe exit without reporting results
+spec:
+  rules:
+    - name: k8s-api
+      type: not-a-check-type
+      host: kubernetes.default.svc
+      port: 443

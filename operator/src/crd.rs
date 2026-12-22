@@ -78,7 +78,8 @@ pub struct ContextSpec {
 ///
 /// Conditions follow the standard Kubernetes convention:
 /// - `Reconciled=True`  — operator successfully reconciled; results may be available
-/// - `Reconciled=False` — reconciliation failed (see reason/message)
+/// - `Reconciled=False` — reconciliation failed, or the probe ended without
+///   reporting results (see reason/message)
 /// - `Reconciled=Unknown` — probe running, waiting for results
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct NetworkAssertionStatus {
