@@ -7,6 +7,8 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+from netcheck.checks.outcome import Outcome, classify_connect_error
+
 logger = logging.getLogger("netcheck.postgres")
 
 DEFAULT_POSTGRES_VALIDATION_RULE = """
@@ -24,6 +26,34 @@ GRANTABLE_PRIVILEGES = {
     "sequence": {"USAGE", "SELECT", "UPDATE"},
     "function": {"EXECUTE"},
 }
+
+# libpq reports a failed connection as a message, and psycopg keeps the socket error out
+# of the exception chain, so these are the only signal available for a refused or timed
+# out connection. Anything else stays inconclusive: it says nothing about the path.
+_BLOCKED_CONNECTION_MESSAGES = (
+    "connection refused",
+    "connection timed out",
+    "timeout expired",
+)
+
+
+def _classify_postgres_failure(error: BaseException) -> Outcome:
+    """Classify why a Postgres check did not succeed.
+
+    A server that rejects the statement answered it, so the destination was reached. A
+    failure before that is a connection error, classified the way tcp classifies one.
+    """
+    if getattr(error, "sqlstate", None) is not None:
+        return Outcome.reached
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, OSError):
+            return classify_connect_error(cause)
+        cause = cause.__cause__
+    message = str(error).lower()
+    if any(blocked in message for blocked in _BLOCKED_CONNECTION_MESSAGES):
+        return Outcome.blocked
+    return Outcome.inconclusive
 
 
 def postgres_query_check(
@@ -67,6 +97,7 @@ def postgres_query_check(
         result_data["success"] = False
         result_data["exception-type"] = error.__class__.__name__
         result_data["exception"] = str(error)
+        result_data["outcome"] = _classify_postgres_failure(error)
         sqlstate = getattr(error, "sqlstate", None)
         if sqlstate is not None:
             result_data["sqlstate"] = sqlstate
@@ -108,6 +139,8 @@ def postgres_grants_check(
         result_data["success"] = False
         result_data["exception-type"] = error.__class__.__name__
         result_data["exception"] = str(error)
+        # The privileges were never looked at, so the check says nothing about them.
+        result_data["outcome"] = Outcome.inconclusive
         sqlstate = getattr(error, "sqlstate", None)
         if sqlstate is not None:
             result_data["sqlstate"] = sqlstate
