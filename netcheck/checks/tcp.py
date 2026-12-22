@@ -2,6 +2,8 @@ import datetime
 import logging
 import socket
 
+from netcheck.checks.outcome import Outcome, classify_connect_error
+
 logger = logging.getLogger("netcheck.tcp")
 DEFAULT_TCP_VALIDATION_RULE = """
 data.connected == true
@@ -34,18 +36,22 @@ def tcp_check(
         ):
             result_data["connected"] = True
             result_data["error"] = None
-    except TimeoutError:
+            result_data["outcome"] = Outcome.reached.value
+    except TimeoutError as e:
         logger.debug(f"TCP connection to {host}:{port} timed out")
         result_data["connected"] = False
         result_data["error"] = f"Connection timed out after {timeout}s"
-    except ConnectionRefusedError:
+        result_data["outcome"] = classify_connect_error(e).value
+    except ConnectionRefusedError as e:
         logger.debug(f"TCP connection to {host}:{port} refused")
         result_data["connected"] = False
         result_data["error"] = f"Connection refused to {host}:{port}"
+        result_data["outcome"] = classify_connect_error(e).value
     except OSError as e:
         logger.debug(f"TCP connection to {host}:{port} failed: {e}")
         result_data["connected"] = False
         result_data["error"] = str(e)
+        result_data["outcome"] = classify_connect_error(e).value
 
     result_data["endTimestamp"] = datetime.datetime.now(datetime.UTC).isoformat()
 

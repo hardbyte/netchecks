@@ -76,7 +76,7 @@ def test_tcp_connectivity_with_installed_operator(netchecks, k8s_namespace, test
         test_data = json.loads(result["properties"]["data"])
         if result["policy"] == "tcp-to-k8s-api":
             assert test_data["connected"] is True
-        elif result["policy"] == "tcp-to-nonexistent":
+        elif result["policy"] == "tcp-to-closed-port":
             assert test_data["connected"] is False
 
     # Delete the network assertion

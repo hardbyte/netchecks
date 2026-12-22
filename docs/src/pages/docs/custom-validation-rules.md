@@ -109,6 +109,7 @@ The following keys are available in the `data` object for HTTP checks:
 - `status-code` - the HTTP status code
 - `body` - the HTTP response body
 - `headers` - the HTTP response headers
+- `outcome` - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
 
 
 {% callout title="Redaction" type="warning" %}
@@ -137,6 +138,39 @@ If an exception occurs during the check, the `exception` and `exception-type` ke
 data. 
 {% /callout %}
 
+
+## Asserting that access is blocked
+
+Use `expected: fail` on an `http` or `tcp` rule to assert that a destination is blocked. The probe
+records an `outcome`, which decides the result when the rule has no custom `validate.pattern`:
+
+| Outcome | Meaning | Result |
+| --- | --- | --- |
+| `blocked` | The connection timed out, was refused, or was rejected by the network or an egress proxy | `pass` |
+| `reached` | The destination answered, including with a 403 or an invalid certificate | `fail` |
+| `inconclusive` | The hostname didn't resolve, the connection was dropped after being accepted, or the check is misconfigured | `error` |
+
+If the namespace also blocks DNS, use an IP address so that the check tests the connection itself.
+
+A service that is down looks the same as one that is blocked. Pair the rule with an
+`expected: pass` rule for the same destination from somewhere that should have access.
+
+If you add a `validate.pattern`, the rule passes when the pattern is false, whatever the response. An
+inconclusive check is still an `error`. For example, if a gateway blocks requests by answering 403,
+assert that response directly:
+
+```yaml
+    - name: gateway-denies-request
+      type: http
+      url: https://internal.example.com
+      expected: pass
+      validate:
+        message: The gateway should deny this request.
+        pattern: "data['status-code'] == 403"
+```
+
+`dns` and `postgres` rules don't report an outcome. For those, `expected: fail` passes whenever the
+validation rule is false.
 
 ## Links
 

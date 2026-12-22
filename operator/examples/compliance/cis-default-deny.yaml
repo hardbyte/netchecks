@@ -14,14 +14,19 @@ spec:
   schedule: "@hourly"
   rules:
     - name: egress-blocked
-      type: http
-      url: https://example.com
+      type: tcp
+      # An IP address, because a hostname that can't be resolved is reported as an error
+      # rather than as blocked.
+      host: 1.1.1.1
+      port: 443
       expected: fail
       validate:
         message: Default deny should block egress to the internet
     - name: cross-namespace-blocked
-      type: http
-      url: http://api.production:8080
+      type: tcp
+      # Replace with a service in another namespace. Use its ClusterIP if DNS is blocked.
+      host: api.production
+      port: 8080
       expected: fail
       validate:
         message: Default deny should block cross-namespace traffic
