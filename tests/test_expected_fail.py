@@ -6,6 +6,9 @@ import json
 import socket
 import threading
 
+import dns.exception
+import dns.resolver
+import psycopg
 import pytest
 import requests
 from typer.testing import CliRunner
@@ -184,3 +187,91 @@ def test_cli_describes_blocked_reached_and_inconclusive(http_server, closed_port
     status, stderr = invoke("typo.example", 443)
     assert status == "error"
     assert "Inconclusive" in stderr
+
+# --- dns and postgres -------------------------------------------------------
+# `expected: fail` used to pass on any failure for these types, so a mistyped
+# hostname or a nameserver that was down looked like a blocked destination.
+
+
+@pytest.fixture
+def dns_raises(monkeypatch):
+    def install(error):
+        class StubResolver:
+            nameservers = []
+
+            def resolve(self, *args, **kwargs):
+                raise error
+
+        monkeypatch.setattr(dns.resolver, "get_default_resolver", lambda: StubResolver())
+
+    return install
+
+
+def test_dns_nxdomain_is_blocked(dns_raises):
+    dns_raises(dns.resolver.NXDOMAIN())
+    result = run_rule(type="dns", host="no-such-name.example", server="127.0.0.1")
+    assert result["data"]["outcome"] == "blocked"
+    assert result["status"] == "pass"
+
+
+def test_dns_timeout_is_blocked(dns_raises):
+    dns_raises(dns.exception.Timeout())
+    result = run_rule(type="dns", host="example.com", server="127.0.0.1")
+    assert result["data"]["outcome"] == "blocked"
+    assert result["status"] == "pass"
+
+
+def test_dns_server_failure_is_inconclusive(dns_raises):
+    dns_raises(dns.resolver.NoNameservers("SERVFAIL"))
+    result = run_rule(type="dns", host="example.com", server="127.0.0.1")
+    assert result["data"]["outcome"] == "inconclusive"
+    assert result["status"] == "error"
+    assert "Inconclusive" in result["message"]
+
+
+def test_postgres_connection_refused_is_blocked(closed_port):
+    result = run_rule(
+        type="postgres",
+        dsn=f"postgresql://user:pass@127.0.0.1:{closed_port}/db",
+        query="select 1",
+    )
+    assert result["data"]["outcome"] == "blocked"
+    assert result["status"] == "pass"
+
+
+def test_postgres_unresolvable_host_is_inconclusive(unresolvable):
+    result = run_rule(
+        type="postgres",
+        dsn="postgresql://user:pass@typo.example:5432/db",
+        query="select 1",
+    )
+    assert result["data"]["outcome"] == "inconclusive"
+    assert result["status"] == "error"
+
+
+def test_postgres_denied_query_still_passes(monkeypatch):
+    def deny(**kwargs):
+        raise psycopg.errors.InsufficientPrivilege("permission denied for table secrets")
+
+    monkeypatch.setattr("netcheck.checks.postgres._execute_query", deny)
+    result = run_rule(
+        type="postgres",
+        dsn="postgresql://user:pass@127.0.0.1:5432/db",
+        query="select * from secrets",
+    )
+    assert result["data"]["outcome"] == "reached"
+    assert result["status"] == "pass"
+
+
+def test_postgres_grants_failure_is_inconclusive(monkeypatch):
+    def fail(*args, **kwargs):
+        raise psycopg.OperationalError("connection failed")
+
+    monkeypatch.setattr("netcheck.checks.postgres.psycopg.connect", fail)
+    result = run_rule(
+        type="postgres-grants",
+        dsn="postgresql://user:pass@127.0.0.1:5432/db",
+        rules=[{"name": "no-writes", "mode": "deny", "objects": {"type": "table"}, "privileges": ["INSERT"]}],
+    )
+    assert result["data"]["outcome"] == "inconclusive"
+    assert result["status"] == "error"
