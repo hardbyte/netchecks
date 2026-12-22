@@ -188,12 +188,14 @@ def test_payload_reflected_in_an_error_is_redacted(echo_server, run_rules, expec
 
 
 def test_error_without_a_response_keeps_its_details(run_rules):
+    # Close the socket before connecting: macOS drops connections to a bound port that isn't listening
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{unused.getsockname()[1]}/"
-        result = results(run_rules({"url": url, "method": "post", "json": {}}))[0]
+        port = unused.getsockname()[1]
 
-    assert "refused" in result["data"]["exception"]
+    result = results(run_rules({"url": f"http://127.0.0.1:{port}/", "method": "post", "json": {}, "timeout": 5}))[0]
+
+    assert f"port={port}" in result["data"]["exception"]
 
 
 def test_failed_parse_does_not_log_its_input(tmp_path):
