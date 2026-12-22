@@ -260,8 +260,8 @@ spec:
 ## Override Service Account for a 
 
 Netchecks probes run using the ``default`` service account in the target namespace. In 
-some environments you will need to create ServiceAccounts for your probes and grant permissions to the service account using RBAC. Many custom overrides for the generated
-Job/CronJob can be achieved using the Network Assertion ``template``:
+some environments you will need to create ServiceAccounts for your probes and grant permissions to the service account using RBAC. Set the
+service account with the Network Assertion [``template``](probe-pods):
 
 ```yaml
 apiVersion: v1
