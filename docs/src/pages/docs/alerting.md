@@ -35,17 +35,17 @@ spec:
   - name: Netcheck
     rules:
     - alert: FailingPolicy
-      expr: policy_report_summary{status='Fail'} != 0
+      expr: policy_report_summary{status=~'Fail|Error'} != 0
       for: 1m
       labels:
         severity: warning
       annotations:
         summary: Policy is failing (instance {{ $labels.instance }})
-        description: "Policy {{ $labels.name }} is Failing.\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
+        description: "Policy {{ $labels.name }} is failing or inconclusive.\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
 ```
 
 This configuration defines an alerting rule *FailingPolicy*. The rule triggers a warning alert when any 
-policy reports a failure status. The alert includes details about the failing policy, its value, and associated labels.
+policy reports a failure, or an error because a check was inconclusive. The alert includes details about the failing policy, its value, and associated labels.
 
 ![Grafana Alert Screenshot](/images/alerting/grafana_alerts.png)
 

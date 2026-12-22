@@ -2,11 +2,24 @@
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`expected: fail` on `http` and `tcp` rules can report different results.** These rules used to pass whenever the check did not succeed, so a mistyped hostname or a 403 from a reachable server looked the same as a blocked connection. Without a custom validation rule they now report:
+  - `pass` only if a connection was attempted and prevented;
+  - `fail` if the destination was reached, including when it answers with an error status or an invalid certificate;
+  - `error` if the check was inconclusive, for example because the hostname did not resolve.
+- Rules with a custom `validate.pattern` keep their results, except that inconclusive checks are now `error` instead of `pass`. To keep asserting on a response such as a 404, add a pattern: `data['status-code'] in [200, 201]` reproduces the old behavior.
+- If you alert on failed PolicyReport results, alert on `error` as well.
+- Namespaces that block DNS should use an IP address in `expected: fail` rules. The compliance examples now do.
+- **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead.
+
 ### CLI
 
 - **JSON request bodies** for HTTP checks ([#352](https://github.com/hardbyte/netchecks/issues/352)): set `json` on an HTTP rule in the CLI configuration or a `NetworkAssertion`, or pass `--json` to `netcheck http`. Templates in the body keep their types, so numbers, booleans, nulls, objects and arrays are sent as such.
 - The request body, and the response to a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
-- **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead.
+- `http` and `tcp` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.
+- Results of `expected: fail` rules explain a `fail` or `error` in `message`, which the operator copies into the PolicyReport.
+- `--should-fail -v` no longer prints that a check worked when it failed as expected, and the reverse.
 
 ## 0.11.0
 

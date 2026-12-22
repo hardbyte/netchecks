@@ -10,6 +10,7 @@ from netcheck.checks.http import (
     validate_http_rule,
 )
 from netcheck.checks.internal import internal_check
+from netcheck.checks.outcome import Outcome
 from netcheck.checks.postgres import (
     DEFAULT_POSTGRES_GRANTS_VALIDATION_RULE,
     DEFAULT_POSTGRES_VALIDATION_RULE,
@@ -192,6 +193,7 @@ def check_individual_assertion(
     if "name" in test_config:
         test_detail["name"] = test_config["name"]
 
+    uses_default_rule = validation_rule in (None, DEFAULT_HTTP_VALIDATION_RULE, DEFAULT_TCP_VALIDATION_RULE)
     if validation_rule is None:
         # use the default validation rule
         match test_type:
@@ -244,11 +246,33 @@ def check_individual_assertion(
 
     logger.info(f"Probe result: {test_detail}")
 
-    # Add the pass/status to the individual result. We also support an "expected": "fail" option
-    # which will cause the test to fail if the validation passes.
     if test_config.get("expected") == "fail":
-        test_detail["status"] = "fail" if passed else "pass"
+        status, message = _status_when_expected_to_fail(test_detail["data"], passed, uses_default_rule)
+        test_detail["status"] = status
+        if message is not None:
+            test_detail["message"] = message
     else:
         test_detail["status"] = "pass" if passed else "fail"
 
     return test_detail
+
+
+def _status_when_expected_to_fail(data: dict, passed: bool, uses_default_rule: bool) -> tuple[str, str | None]:
+    """
+    Decide the status of an `expected: fail` rule, with a message when the reason isn't obvious.
+
+    Without a custom validation rule, `expected: fail` asserts that the destination is blocked, so
+    any response is a failure. A custom rule states what must not be true, so it is only inverted.
+    Probes that don't report an outcome (e.g. dns) are always inverted.
+    """
+    if passed:
+        return "fail", None
+
+    outcome = data.get("outcome")
+    if outcome == Outcome.inconclusive:
+        reason = data.get("exception") or data.get("error")
+        return "error", f"Inconclusive, could not tell whether the destination is blocked: {reason}"
+    if outcome == Outcome.reached and uses_default_rule:
+        detail = f"HTTP status {data['status-code']}" if "status-code" in data else data.get("exception")
+        return "fail", f"Expected the destination to be blocked, but it was reached: {detail}"
+    return "pass", None

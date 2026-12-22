@@ -15,8 +15,11 @@ spec:
   schedule: "*/30 * * * *"
   rules:
     - name: block-egress-to-internet
-      type: http
-      url: https://example.com
+      type: tcp
+      # An IP address, because a hostname that can't be resolved is reported as an error
+      # rather than as blocked.
+      host: 1.1.1.1
+      port: 443
       expected: fail
       validate:
         message: CDE pods must not reach arbitrary external hosts

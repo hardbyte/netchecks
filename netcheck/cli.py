@@ -168,8 +168,7 @@ def http(
 
 
 def output_result(result, should_fail, verbose):
-    failed = result["status"] == "fail"
-    notify_for_unexpected_test_result(failed, should_fail, verbose=verbose)
+    notify_test_result(result["status"], should_fail, verbose=verbose)
     print_json(data=result)
 
 
@@ -321,18 +320,21 @@ def postgres(
     output_result(result, should_fail, verbose)
 
 
-def notify_for_unexpected_test_result(failed, should_fail, verbose=False):
-    if verbose:
-        if failed:
-            if not should_fail:
-                err_console.print("[bold red]:boom: Failed but was expected to pass[/]")
-            else:
-                err_console.print("[yellow]:cross_mark: Failed. As expected.[/]")
+def notify_test_result(status, should_fail, verbose=False):
+    """Describe a result whose status already accounts for whether the check should fail."""
+    if not verbose:
+        return
+    if status == "error":
+        err_console.print("[yellow]:warning: Inconclusive, the check could not tell whether access is blocked[/]")
+    elif should_fail:
+        if status == "pass":
+            err_console.print("[green]✔ Failed (as expected)[/]")
         else:
-            if not should_fail:
-                err_console.print("[green]✔ Passed (as expected)[/]")
-            else:
-                err_console.print("[bold red]:bomb: The network test worked but was expected to fail![/]")
+            err_console.print("[bold red]:bomb: The network test worked but was expected to fail![/]")
+    elif status == "pass":
+        err_console.print("[green]✔ Passed (as expected)[/]")
+    else:
+        err_console.print("[bold red]:boom: Failed but was expected to pass[/]")
 
 
 if __name__ == "__main__":

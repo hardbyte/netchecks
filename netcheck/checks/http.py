@@ -15,6 +15,7 @@ urllib3.disable_warnings()
 import requests
 from requests.adapters import HTTPAdapter
 
+from netcheck.checks.outcome import Outcome, classify_http_error
 from netcheck.validation import NetcheckConfigError
 
 
@@ -145,7 +146,13 @@ def http_request_check(
     if encoded_body is not None:
         requests_kwargs["data"] = encoded_body
 
+    # Recorded from a hook so that a redirect to an unreachable host still counts as reaching
+    # the host that issued the redirect.
+    def record_response(response, *args, **kwargs):
+        result_data["outcome"] = Outcome.reached.value
+
     session = requests.Session()
+    session.hooks["response"].append(record_response)
     if source_ip is not None:
         adapter = _SourceAddressAdapter(source_ip)
         session.mount("http://", adapter)
@@ -161,6 +168,7 @@ def http_request_check(
         logger.debug("Caught exception", exc_info=e)
         result_data["exception-type"] = e.__class__.__name__
         result_data["exception"] = str(e)
+        result_data.setdefault("outcome", classify_http_error(e).value)
 
     result_data["endTimestamp"] = datetime.datetime.now(datetime.UTC).isoformat()
 

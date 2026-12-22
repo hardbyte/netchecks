@@ -126,6 +126,10 @@ $ netcheck dns --server=1.1.1.1 --host=made.updomain --should-fail
 
 Note the resulting status will show **pass** if the check fails as expected, and **fail** if the check passes unexpectedly!
 
+For `http` and `tcp` checks, `--should-fail` asserts that the destination is blocked. Any response counts as **fail**, even a
+403, and a check that can't tell (for example because the hostname doesn't resolve) shows **error**. See
+[Asserting that access is blocked](docs/src/pages/docs/custom-validation-rules.md#asserting-that-access-is-blocked).
+
 netcheck has built in default validation for each check type. For example, the `dns` check will pass if the DNS response code is `NOERROR`, there is at least one `A` record, and resolver responds in under 10 seconds. Custom validation is also possible, see the [Custom Validation](#custom-validation) section below.
 
 
@@ -168,10 +172,11 @@ netcheck http --url https://pie.dev/headers \
 ```
 
 
-Ensure that a POST request fails:
+Ensure that a POST request is not successful:
 
 ```shell
-$ netcheck http --method=post --url=https://s3.ap-southeast-2.amazonaws.com --should-fail
+$ netcheck http --method=post --url=https://s3.ap-southeast-2.amazonaws.com --should-fail \
+  --validation-rule "data['status-code'] in [200, 201]"
 ```
 
 

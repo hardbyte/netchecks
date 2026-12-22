@@ -155,3 +155,13 @@ def test_http_command_rejects_invalid_json_option(echo_server, args, exit_code):
 
     assert runner.invoke(app, ["http", "--url", url, *args]).exit_code == exit_code
     assert received == []
+
+
+def test_expected_fail_redacts_payload(echo_server, run_rules):
+    url, _ = echo_server
+    rule = {"url": url, "method": "post", "json": {"token": "{{ ctx.token }}"}, "expected": "fail"}
+
+    output = run_rules(rule)
+
+    assert results(output)[0]["status"] == "fail"
+    assert SECRET not in output.output
