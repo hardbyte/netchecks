@@ -26,6 +26,7 @@
 - **A crashed probe no longer leaves an old `pass` in place.** The operator only looked at probe pods that succeeded, so when a later run crashed, the PolicyReport and status kept the previous result. Once the probe Job has used up its retries, every rule is now reported as `error` with the exit code and the pod to check for logs. If you alert on failed PolicyReport results, alert on `error` as well.
 - A `NetworkAssertion` whose probe crashed now has the status reason `ProbeFailed` instead of staying `Progressing`. While the Job is being retried, the status message describes the last failure ([#42](https://github.com/hardbyte/netchecks/issues/42)).
 - `status.summary` no longer keeps counts from earlier runs, such as `{"pass": 1, "fail": 1}` for a single rule that went from passing to failing.
+- `spec.template.spec.runtimeClassName` is applied to probe pods, so probes can run under the same runtime as the workload they stand in for, such as gVisor or Kata Containers. It was ignored before.
 
 ## 0.11.0
 
