@@ -73,7 +73,22 @@ pub async fn reconcile(
 struct ReconcileOutcome {
     action: Action,
     job_name: String,
-    summary: Option<serde_json::Value>,
+    probe: ProbeState,
+}
+
+/// What the probe Jobs of an assertion currently say about it.
+#[derive(Debug, PartialEq)]
+enum ProbeState {
+    /// No run has finished yet. `last_attempt` describes the most recent
+    /// failed attempt if the Job is being retried.
+    Waiting { last_attempt: Option<String> },
+    /// The latest finished run reported results.
+    Completed { summary: serde_json::Value },
+    /// The latest finished run ended without reporting results.
+    Failed {
+        summary: serde_json::Value,
+        message: String,
+    },
 }
 
 /// Inner reconciliation logic.
@@ -118,7 +133,7 @@ async fn reconcile_inner(
     }
 
     // Step 3: Process completed probe pods
-    let summary = process_completed_jobs(&ctx, &resource, &namespace).await?;
+    let probe = process_finished_jobs(&ctx, &resource, &namespace).await?;
 
     guard.record_result("success", "Reconciled");
 
@@ -127,8 +142,8 @@ async fn reconcile_inner(
         // Scheduled assertion — owns(cronjobs) provides event-driven updates;
         // this requeue is a safety net.
         Action::requeue(Duration::from_secs(300))
-    } else if summary.is_some() {
-        // One-time job completed and results processed — slow requeue
+    } else if !matches!(probe, ProbeState::Waiting { .. }) {
+        // One-time job finished and its outcome is recorded — slow requeue
         Action::requeue(Duration::from_secs(3600))
     } else {
         // One-time job still running — requeue to check again
@@ -139,7 +154,7 @@ async fn reconcile_inner(
     Ok(ReconcileOutcome {
         action,
         job_name: name,
-        summary,
+        probe,
     })
 }
 
@@ -198,6 +213,46 @@ fn format_summary_message(summary: &serde_json::Value) -> String {
     }
 }
 
+/// Build the status condition and result summary for a probe state.
+fn status_for_probe(probe: &ProbeState) -> (StatusCondition, Option<&serde_json::Value>) {
+    match probe {
+        ProbeState::Completed { summary } => (
+            build_condition("True", "ProbeComplete", &format_summary_message(summary)),
+            Some(summary),
+        ),
+        ProbeState::Failed { summary, message } => (
+            build_condition("False", "ProbeFailed", message),
+            Some(summary),
+        ),
+        ProbeState::Waiting { last_attempt: None } => (
+            build_condition(
+                "Unknown",
+                "Progressing",
+                "Probe job created, waiting for results",
+            ),
+            None,
+        ),
+        ProbeState::Waiting {
+            last_attempt: Some(attempt),
+        } => (
+            build_condition("Unknown", "Progressing", &format!("{attempt} Retrying.")),
+            None,
+        ),
+    }
+}
+
+/// Turn a summary into a merge patch that replaces the previous one.
+///
+/// A summary omits zero counts, and a merge patch keeps keys it doesn't
+/// mention, so counts from an earlier run have to be removed with nulls.
+fn summary_merge_patch(summary: &serde_json::Value) -> serde_json::Value {
+    ["pass", "fail", "warn", "error", "skip"]
+        .into_iter()
+        .map(|key| (key.to_string(), summary[key].clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 /// Update the NetworkAssertion status after a successful reconciliation.
 async fn update_status_success(
     client: &Client,
@@ -208,23 +263,14 @@ async fn update_status_success(
     let namespace = na.namespace().ok_or(ReconcileError::MissingNamespace)?;
     let generation = na.metadata.generation;
 
-    let (condition_status, reason, message) = match &outcome.summary {
-        Some(summary) => ("True", "ProbeComplete", format_summary_message(summary)),
-        None => (
-            "Unknown",
-            "Progressing",
-            "Probe job created, waiting for results".to_string(),
-        ),
-    };
-
-    let condition = build_condition(condition_status, reason, &message);
+    let (condition, summary) = status_for_probe(&outcome.probe);
 
     let status_patch = serde_json::json!({
         "status": {
             "observedGeneration": generation,
             "jobName": outcome.job_name,
             "conditions": [condition],
-            "summary": outcome.summary,
+            "summary": summary.map(summary_merge_patch),
         }
     });
 
@@ -233,7 +279,12 @@ async fn update_status_success(
         .patch_status(&name, &PatchParams::default(), &Patch::Merge(status_patch))
         .await?;
 
-    tracing::debug!(name, namespace, reason, "updated NetworkAssertion status");
+    tracing::debug!(
+        name,
+        namespace,
+        reason = condition.reason,
+        "updated NetworkAssertion status"
+    );
     Ok(())
 }
 
@@ -742,46 +793,192 @@ fn apply_template_overrides(pod_template: &mut PodTemplateSpec, overrides: &serd
 // Result processing
 // ---------------------------------------------------------------------------
 
-/// Check for completed probe pods and process their results into a PolicyReport.
+/// Whether a Job has the given condition type set to `True`.
+fn job_has_condition(job: &Job, condition_type: &str) -> bool {
+    job.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c.type_ == condition_type && c.status == "True")
+        })
+}
+
+/// The most recently started Job that has either completed or given up.
 ///
-/// Returns `Some(summary)` with pass/fail/etc counts if results were processed,
-/// or `None` if no completed pod was found yet.
-async fn process_completed_jobs(
+/// A failed Job counts as a run: skipping it would leave the results of an
+/// older successful run standing as if they were current.
+fn latest_finished_job(jobs: &[Job]) -> Option<&Job> {
+    jobs.iter()
+        .filter(|j| j.metadata.deletion_timestamp.is_none())
+        .filter(|j| job_has_condition(j, "Complete") || job_has_condition(j, "Failed"))
+        .max_by_key(|j| j.metadata.creation_timestamp.clone())
+}
+
+/// The newest pod in the given phase.
+fn latest_pod_in_phase<'a>(pods: &'a [Pod], phase: &str) -> Option<&'a Pod> {
+    pods.iter()
+        .filter(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some(phase))
+        .max_by_key(|p| p.metadata.creation_timestamp.clone())
+}
+
+/// Label selector matching only the pods created by this Job.
+fn job_pod_selector(job: &Job) -> String {
+    job.spec
+        .as_ref()
+        .and_then(|s| s.selector.as_ref())
+        .and_then(|s| s.match_labels.as_ref())
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| format!("job-name={}", job.name_any()))
+}
+
+/// Explain why a probe did not report results.
+///
+/// Points at the pod's logs rather than quoting them, because probe output can
+/// contain request data that is redacted from normal results.
+fn describe_probe_failure(job: &Job, pods: &[Pod]) -> String {
+    let Some(pod) = latest_pod_in_phase(pods, "Failed") else {
+        return format!(
+            "Probe job {} failed before reporting results.",
+            job.name_any()
+        );
+    };
+    let status = pod.status.as_ref();
+    let terminated = status
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|statuses| {
+            statuses
+                .iter()
+                .find_map(|c| c.state.as_ref()?.terminated.as_ref())
+        });
+
+    let cause = match (terminated, status.and_then(|s| s.reason.as_deref())) {
+        (_, Some(reason)) => format!(" ({reason})"),
+        (Some(t), None) => match t.reason.as_deref() {
+            Some(reason) if reason != "Error" => format!(" ({reason}, exit code {})", t.exit_code),
+            _ => format!(" (exit code {})", t.exit_code),
+        },
+        (None, None) => String::new(),
+    };
+    format!(
+        "Probe failed before reporting results{cause}. See the logs of pod {}.",
+        pod.name_any()
+    )
+}
+
+/// Build probe output that marks every rule as `error`.
+///
+/// Uses the same shape as the CLI output so it takes the same path into the
+/// PolicyReport as real results.
+fn failed_probe_results(
+    rules: &[Rule],
+    message: &str,
+    finished_at: Option<String>,
+) -> serde_json::Value {
+    let assertions: Vec<serde_json::Value> = rules
+        .iter()
+        .map(|rule| {
+            let mut result = serde_json::json!({
+                "name": rule.name,
+                "status": "error",
+                "message": message,
+                "spec": {"type": rule.fields.get("type")},
+                "data": {},
+            });
+            if let Some(finished_at) = &finished_at {
+                result["data"]["endTimestamp"] = serde_json::json!(finished_at);
+            }
+            serde_json::json!({"name": rule.name, "results": [result]})
+        })
+        .collect();
+    serde_json::json!({"assertions": assertions})
+}
+
+/// When the Job gave up, as an RFC 3339 string.
+fn job_failed_at(job: &Job) -> Option<String> {
+    job.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == "Failed")?
+        .last_transition_time
+        .as_ref()
+        .map(|t| t.0.to_string())
+}
+
+/// Record the outcome of the latest finished probe Job in a PolicyReport.
+async fn process_finished_jobs(
     ctx: &OperatorContext,
     na: &NetworkAssertion,
     namespace: &str,
-) -> Result<Option<serde_json::Value>, ReconcileError> {
+) -> Result<ProbeState, ReconcileError> {
     let client = &ctx.kube_client;
     let observability = &ctx.observability;
     let name = na.name_any();
+    let jobs_api: Api<Job> = Api::namespaced(client.clone(), namespace);
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
 
-    let label_selector = format!(
-        "app.kubernetes.io/name=netchecks,app.kubernetes.io/component=probe,app.kubernetes.io/instance={}",
-        name
-    );
+    let job_selector =
+        format!("app.kubernetes.io/name=netchecks,app.kubernetes.io/instance={name}");
+    let jobs = jobs_api
+        .list(&ListParams::default().labels(&job_selector))
+        .await?
+        .items;
+
+    let Some(job) = latest_finished_job(&jobs) else {
+        let retrying = jobs
+            .iter()
+            .filter(|j| j.metadata.deletion_timestamp.is_none())
+            .filter(|j| j.status.as_ref().and_then(|s| s.failed).unwrap_or(0) > 0)
+            .max_by_key(|j| j.metadata.creation_timestamp.clone());
+        let last_attempt = match retrying {
+            Some(job) => {
+                let pods = pods_api
+                    .list(&ListParams::default().labels(&job_pod_selector(job)))
+                    .await?;
+                Some(describe_probe_failure(job, &pods.items))
+            }
+            None => None,
+        };
+        return Ok(ProbeState::Waiting { last_attempt });
+    };
 
     let pods = pods_api
-        .list(&ListParams::default().labels(&label_selector))
+        .list(&ListParams::default().labels(&job_pod_selector(job)))
+        .await?
+        .items;
+
+    if job_has_condition(job, "Failed") {
+        let message = describe_probe_failure(job, &pods);
+        tracing::warn!(name, namespace, job = %job.name_any(), message, "probe job failed");
+
+        let probe_results = failed_probe_results(&na.spec.rules, &message, job_failed_at(job));
+        let summary = summarize_results(&probe_results);
+        let report_resource = ctx.policy_report_resource().await?;
+        upsert_policy_report(
+            client,
+            report_resource,
+            &probe_results,
+            na,
+            namespace,
+            &ctx.config,
+            &summary,
+        )
         .await?;
+        observability.record_policy_report_updated();
+        return Ok(ProbeState::Failed { summary, message });
+    }
 
-    // Find the most recently completed pod (by creation timestamp)
-    let completed_pod = pods
-        .items
-        .iter()
-        .filter(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Succeeded"))
-        .max_by_key(|p| p.metadata.creation_timestamp.clone());
-
-    let Some(pod) = completed_pod else {
-        // Check for failed pods
-        let has_failed = pods
-            .items
-            .iter()
-            .any(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Failed"));
-        if has_failed {
-            tracing::warn!(name, namespace, "probe pod(s) failed");
-        }
-        return Ok(None);
+    let Some(pod) = latest_pod_in_phase(&pods, "Succeeded") else {
+        return Ok(ProbeState::Waiting { last_attempt: None });
     };
 
     let pod_name = pod.name_any();
@@ -791,7 +988,7 @@ async fn process_completed_jobs(
 
     if log.starts_with("unable to retrieve container logs") {
         tracing::warn!(pod = %pod_name, "unable to retrieve container logs");
-        return Ok(None);
+        return Ok(ProbeState::Waiting { last_attempt: None });
     }
 
     let probe_results: serde_json::Value = serde_json::from_str(&log).map_err(|err| {
@@ -815,7 +1012,7 @@ async fn process_completed_jobs(
     record_probe_metrics(&probe_results, &name, observability);
 
     observability.record_policy_report_updated();
-    Ok(Some(summary))
+    Ok(ProbeState::Completed { summary })
 }
 
 /// Record probe timing metrics from the results.
@@ -1705,6 +1902,152 @@ mod tests {
     fn format_summary_message_null() {
         let summary = serde_json::Value::Null;
         assert_eq!(format_summary_message(&summary), "No results yet");
+    }
+
+    fn finished_job(name: &str, created: &str, condition: &str) -> Job {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": name, "creationTimestamp": created},
+            "spec": {
+                "selector": {"matchLabels": {"batch.kubernetes.io/controller-uid": name}},
+                "template": {},
+            },
+            "status": {"conditions": [{
+                "type": condition,
+                "status": "True",
+                "lastTransitionTime": "2026-01-01T00:10:00Z",
+            }]},
+        }))
+        .unwrap()
+    }
+
+    fn failed_pod(name: &str, status: serde_json::Value) -> Pod {
+        let mut status = status;
+        status["phase"] = serde_json::json!("Failed");
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": name, "creationTimestamp": "2026-01-01T00:00:00Z"},
+            "status": status,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn latest_finished_job_prefers_newer_failure_over_older_success() {
+        let jobs = [
+            finished_job("failed", "2026-01-01T00:01:00Z", "Failed"),
+            finished_job("passed", "2026-01-01T00:00:00Z", "Complete"),
+        ];
+        assert_eq!(latest_finished_job(&jobs).unwrap().name_any(), "failed");
+    }
+
+    #[test]
+    fn latest_finished_job_prefers_newer_success_over_older_failure() {
+        let jobs = [
+            finished_job("failed", "2026-01-01T00:00:00Z", "Failed"),
+            finished_job("passed", "2026-01-01T00:01:00Z", "Complete"),
+        ];
+        assert_eq!(latest_finished_job(&jobs).unwrap().name_any(), "passed");
+    }
+
+    #[test]
+    fn latest_finished_job_ignores_running_and_deleted_jobs() {
+        let mut running = finished_job("running", "2026-01-01T00:02:00Z", "Complete");
+        running.status = None;
+        let mut deleted = finished_job("deleted", "2026-01-01T00:01:00Z", "Complete");
+        deleted.metadata.deletion_timestamp = deleted.metadata.creation_timestamp.clone();
+        assert!(latest_finished_job(&[running, deleted]).is_none());
+    }
+
+    #[test]
+    fn job_pod_selector_is_unique_to_the_job() {
+        let job = finished_job("abc", "2026-01-01T00:00:00Z", "Complete");
+        assert_eq!(
+            job_pod_selector(&job),
+            "batch.kubernetes.io/controller-uid=abc"
+        );
+    }
+
+    #[test]
+    fn describe_probe_failure_explains_the_cause() {
+        let job = finished_job("job", "2026-01-01T00:00:00Z", "Failed");
+        let terminated = |reason: &str, code: i32| {
+            serde_json::json!({"containerStatuses": [{
+                "name": "netcheck", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"reason": reason, "exitCode": code}},
+            }]})
+        };
+        let describe = |status| describe_probe_failure(&job, &[failed_pod("p", status)]);
+
+        assert_eq!(
+            describe(terminated("Error", 1)),
+            "Probe failed before reporting results (exit code 1). See the logs of pod p."
+        );
+        assert_eq!(
+            describe(terminated("OOMKilled", 137)),
+            "Probe failed before reporting results (OOMKilled, exit code 137). See the logs of pod p."
+        );
+        assert_eq!(
+            describe(serde_json::json!({"reason": "Evicted"})),
+            "Probe failed before reporting results (Evicted). See the logs of pod p."
+        );
+        assert_eq!(
+            describe_probe_failure(&job, &[]),
+            "Probe job job failed before reporting results."
+        );
+    }
+
+    #[test]
+    fn failed_probe_results_mark_every_rule_as_error() {
+        let mut other = simple_http_rule();
+        other.name = "other".to_string();
+        let job = finished_job("job", "2026-01-01T00:00:00Z", "Failed");
+        let results =
+            failed_probe_results(&[simple_http_rule(), other], "crashed", job_failed_at(&job));
+
+        assert_eq!(summarize_results(&results), serde_json::json!({"error": 2}));
+        let report = convert_results_for_policy_report(&results);
+        assert_eq!(report[0]["policy"], "http-check");
+        assert_eq!(report[1]["policy"], "other");
+        for entry in report {
+            assert_eq!(entry["result"], "error");
+            assert_eq!(entry["category"], "http");
+            assert_eq!(entry["message"], "crashed");
+            assert_eq!(entry["timestamp"]["seconds"], 1767226200);
+        }
+    }
+
+    #[test]
+    fn summary_merge_patch_clears_counts_from_earlier_runs() {
+        assert_eq!(
+            summary_merge_patch(&serde_json::json!({"error": 1})),
+            serde_json::json!({
+                "pass": null, "fail": null, "warn": null, "error": 1, "skip": null
+            })
+        );
+    }
+
+    #[test]
+    fn status_for_failed_probe_is_not_ready() {
+        let state = ProbeState::Failed {
+            summary: serde_json::json!({"error": 1}),
+            message: "crashed".to_string(),
+        };
+        let (condition, summary) = status_for_probe(&state);
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, "ProbeFailed");
+        assert_eq!(condition.message, "crashed");
+        assert_eq!(summary, Some(&serde_json::json!({"error": 1})));
+    }
+
+    #[test]
+    fn status_for_waiting_probe_mentions_failed_attempt() {
+        let state = ProbeState::Waiting {
+            last_attempt: Some("Probe failed.".to_string()),
+        };
+        let (condition, summary) = status_for_probe(&state);
+        assert_eq!(condition.status, "Unknown");
+        assert_eq!(condition.reason, "Progressing");
+        assert_eq!(condition.message, "Probe failed. Retrying.");
+        assert_eq!(summary, None);
     }
 
     #[test]
