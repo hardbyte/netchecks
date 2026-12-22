@@ -17,11 +17,11 @@ spec:
       expected: pass
       validate:
         message: TCP connection to Kubernetes API should succeed.
-    - name: tcp-to-nonexistent
+    - name: tcp-to-closed-port
       type: tcp
-      host: nonexistent-service.default.svc
+      host: kubernetes.default.svc
       port: 9999
       timeout: 3
       expected: fail
       validate:
-        message: TCP connection to non-existent service should fail.
+        message: TCP connection to non-listening port should fail.

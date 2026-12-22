@@ -4,7 +4,7 @@
     {"name":  "cloudflare-dns", "rules": [{"type": "dns", "server":  "1.1.1.1", "host": "github.com"}] },
     {"name":  "github-status", "rules": [{"type": "http", "url": "https://github.com/status"}] },
     {"name":  "skip-tls-verification", "rules": [{"type": "http", "url": "https://self-signed.badssl.com/", "verify-tls-cert": false}]},
-    {"name":  "fail-for-invalid-tls", "rules": [{"type": "http", "url": "https://self-signed.badssl.com/", "expected": "fail"}]},
+    {"name":  "fail-for-invalid-tls", "rules": [{"type": "http", "url": "https://self-signed.badssl.com/", "validation": "data['status-code'] == 200", "expected": "fail"}]},
     {"name":  "assert-ssl-error-on-invalid-tls", "rules": [
       {"type": "http", "url": "https://self-signed.badssl.com/", "validation": "data['exception-type'] == 'SSLError'"}]}
   ]

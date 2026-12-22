@@ -4,9 +4,9 @@
     {
       "name":  "http-expected",
       "rules": [
-        {"type": "http", "url": "https://pie.dev/status/404", "expected": "fail"},
-        {"type": "http", "url": "https://pie.dev/status/401", "expected": "fail"},
-        {"type": "http", "url": "https://pie.dev/status/500", "expected": "fail"},
+        {"type": "http", "url": "https://pie.dev/status/404", "validation": "data['status-code'] == 200", "expected": "fail"},
+        {"type": "http", "url": "https://pie.dev/status/401", "validation": "data['status-code'] == 200", "expected": "fail"},
+        {"type": "http", "url": "https://pie.dev/status/500", "validation": "data['status-code'] == 200", "expected": "fail"},
         {"type": "http", "url": "https://pie.dev/delay/10", "expected": "fail"}
       ]
     }

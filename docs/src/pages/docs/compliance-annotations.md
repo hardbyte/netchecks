@@ -44,7 +44,7 @@ spec:
   rules:
     - name: block-egress-to-internet
       type: tcp
-      host: example.com
+      host: 1.1.1.1
       port: 443
       expected: fail
       validate:

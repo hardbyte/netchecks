@@ -11,7 +11,7 @@ such as databases, caches, and message brokers.
 ## TCP NetworkAssertion
 
 We create a `NetworkAssertion` to verify that a TCP connection to the Kubernetes API
-on port 443 succeeds, and that connections to a non-existent service are blocked:
+on port 443 succeeds, and that connections to a port with no service fail:
 
 ```yaml
 apiVersion: netchecks.io/v1
@@ -82,6 +82,9 @@ spec:
         message: Web tier must not directly access database tier.
 ```
 
+The hostname has to resolve. Otherwise the result is an `error`, because the connection was never
+attempted. See [asserting that access is blocked](custom-validation-rules#asserting-that-access-is-blocked).
+
 ## Custom Validation Rules
 
 You can write custom CEL validation rules to inspect the probe result data:
@@ -99,6 +102,7 @@ You can write custom CEL validation rules to inspect the probe result data:
 The `data` object contains:
 - `connected` (bool) — whether the TCP connection was established
 - `error` (string or null) — error message if the connection failed
+- `outcome` (string) — `reached`, `blocked` or `inconclusive`
 - `startTimestamp` — ISO 8601 timestamp when the check began
 - `endTimestamp` — ISO 8601 timestamp when the check completed
 
