@@ -55,8 +55,9 @@ spec:
   schedule: "*/15 * * * *"
   rules:
     - name: no-egress-to-internet
-      type: http
-      url: https://example.com
+      type: tcp
+      host: 1.1.1.1
+      port: 443
       expected: fail
       validate:
         message: CDE should not have internet egress
