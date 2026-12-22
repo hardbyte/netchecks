@@ -4,6 +4,11 @@
 
 ### Upgrade notes
 
+- **`expected: fail` on `dns`, `postgres` and `postgres-grants` rules can report different results too** ([#360](https://github.com/hardbyte/netchecks/issues/360)). These rules now classify the failure the way `http` and `tcp` do:
+  - `dns`: `pass` for `NXDOMAIN`, for a refused query and for a timeout; `error` for any other resolver failure.
+  - `postgres`: `error` when the hostname does not resolve; `pass` when the connection was refused or timed out, and when the server rejected the statement.
+  - `postgres-grants`: `error` whenever the check could not run, so a rule never reports on privileges it did not look at.
+  A DNS timeout is treated as blocked, as `tcp` treats one, because a policy that drops the query and a nameserver that is down look the same. Pair it with an `expected: pass` lookup against the same server when the difference matters.
 - **`expected: fail` on `http` and `tcp` rules can report different results.** These rules used to pass whenever the check did not succeed, so a mistyped hostname or a 403 from a reachable server looked the same as a blocked connection. Without a custom validation rule they now report:
   - `pass` only if a connection was attempted and prevented;
   - `fail` if the destination was reached, including when it answers with an error status or an invalid certificate;
