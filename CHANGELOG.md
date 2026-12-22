@@ -29,6 +29,10 @@
 - `status.summary` no longer keeps counts from earlier runs, such as `{"pass": 1, "fail": 1}` for a single rule that went from passing to failing.
 - `spec.template.spec.runtimeClassName` is applied to probe pods, so probes can run under the same runtime as the workload they stand in for, such as gVisor or Kata Containers. It was ignored before.
 
+### Helm Chart
+
+- The NetworkAssertion CRD now validates `spec.context` entries: each needs a `name`, each `configMap`/`secret` reference needs a `name`, every `items` entry needs a `key` and a `path`, and a context may set exactly one of `configMap`, `secret` or `inline`. A context backed by a ConfigMap or Secret also needs a DNS-1123 label as its name, since that is the volume name. Invalid references are rejected on apply instead of failing later with a 422 on the probe Job ([#42](https://github.com/hardbyte/netchecks/issues/42)).
+
 ## 0.11.0
 
 ### Helm Chart
