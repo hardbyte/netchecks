@@ -1,6 +1,8 @@
 import datetime
 import logging
 
+import dns.message
+import dns.rcode
 import dns.resolver
 from dns.exception import Timeout
 
@@ -14,6 +16,20 @@ data['response-code'] == 'NOERROR' &&
 size(data['A']) >= 1 && 
 (timestamp(data['endTimestamp']) - timestamp(data['startTimestamp']) < duration('10s'))
 """
+
+
+def _every_nameserver_refused(error: dns.resolver.NoNameservers) -> bool:
+    """Whether every nameserver that answered the query refused it.
+
+    `NoNameservers` keeps one entry per attempt in `kwargs["errors"]`, and the shape of an
+    entry changed between dnspython releases, so the response is found by type rather than
+    by position. Entries without a response, such as an I/O error, leave it unanswered.
+    """
+    responses = []
+    for entry in (error.kwargs or {}).get("errors") or []:
+        if isinstance(entry, tuple):
+            responses.extend(item for item in entry if isinstance(item, dns.message.Message))
+    return bool(responses) and all(response.rcode() == dns.rcode.REFUSED for response in responses)
 
 
 def get_A_records_by_dns_lookup(
@@ -57,16 +73,21 @@ def get_A_records_by_dns_lookup(
         result["response-code"] = "TIMEOUT"
         result["outcome"] = Outcome.blocked
     except dns.resolver.NXDOMAIN:
-        # The name does not exist. That is an answer, so the query was not blocked.
+        # The server answered that the name does not exist, so the lookup failed, which is
+        # what an `expected: fail` rule asserts about a hostname. A resolver that filters
+        # the name answers the same way, and the two cannot be told apart from here.
         result["response-code"] = "NXDOMAIN"
         result["outcome"] = Outcome.blocked
     except dns.exception.DNSException as e:
         result["response-code"] = "DNSERROR"
         result["exception-type"] = e.__class__.__name__
         result["exception"] = str(e)
-        # A server that refuses the query answered it, so the query was not blocked.
-        # Anything else (SERVFAIL, a malformed reply) says nothing about the path.
-        if isinstance(e, dns.resolver.NoNameservers) and "REFUSED" in str(e):
+        # A server that refuses the query answered it, but a refusal is a deliberate policy
+        # response, which is what an `expected: fail` rule is looking for, so it counts as
+        # blocked. Anything else (SERVFAIL, a malformed reply) says nothing about the path.
+        # Match the response code, not the exception text: the text quotes the name, so a
+        # SERVFAIL for REFUSED.example.com would otherwise look like a refusal.
+        if isinstance(e, dns.resolver.NoNameservers) and _every_nameserver_refused(e):
             result["outcome"] = Outcome.blocked
         else:
             result["outcome"] = Outcome.inconclusive

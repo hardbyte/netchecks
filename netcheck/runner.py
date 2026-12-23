@@ -272,7 +272,7 @@ def _status_when_expected_to_fail(
 
     Without a custom validation rule, `expected: fail` asserts that the destination is blocked, so
     any response is a failure. A custom rule states what must not be true, so it is only inverted.
-    Probes that don't report an outcome (e.g. dns) are always inverted.
+    Probes that don't report an outcome (e.g. internal) are always inverted.
     """
     if passed:
         return "fail", None
@@ -280,6 +280,13 @@ def _status_when_expected_to_fail(
     outcome = data.get("outcome")
     if outcome == Outcome.inconclusive:
         reason = data.get("exception") or data.get("error")
+        if data.get("sqlstate"):
+            # The server answered and rejected the statement, so the check says nothing about
+            # whether the destination is blocked; the error is the check's, not the path's.
+            return "error", (
+                f"The server answered with an error (SQLSTATE {data['sqlstate']}), "
+                f"which does not show the destination is blocked: {reason}"
+            )
         return "error", f"Inconclusive, could not tell whether the destination is blocked: {reason}"
     if outcome == Outcome.reached and uses_default_rule:
         if check_type in ("postgres", "postgres-grants"):

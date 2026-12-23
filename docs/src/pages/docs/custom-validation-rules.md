@@ -169,8 +169,28 @@ assert that response directly:
         pattern: "data['status-code'] == 403"
 ```
 
-`dns` and `postgres` rules don't report an outcome. For those, `expected: fail` passes whenever the
-validation rule is false.
+## Asserting that a lookup, query or grant is refused
+
+`dns`, `postgres` and `postgres-grants` rules record an `outcome` too, with meanings of their own:
+
+| Check | Outcome | Meaning | Result |
+| --- | --- | --- | --- |
+| `dns` | `blocked` | the name did not resolve (`NXDOMAIN`), the server refused the query (`REFUSED`), or the query timed out | `pass` |
+| `dns` | `reached` | the server answered `NOERROR` | `fail` |
+| `dns` | `inconclusive` | any other resolver failure, such as `SERVFAIL` | `error` |
+| `postgres` | `blocked` | the connection was refused, timed out, or could not be routed | `pass` |
+| `postgres` | `reached` | the server rejected the statement because the role lacks the privilege (`SQLSTATE 42501`) | `pass` |
+| `postgres` | `inconclusive` | the hostname did not resolve, the login or database was rejected, or the server answered with any other error, such as a syntax error or a statement timeout | `error` |
+| `postgres-grants` | `inconclusive` | the check could not run, so it never looked at the privileges | `error` |
+
+A DNS timeout counts as `blocked` for the same reason a TCP timeout does: a policy that drops
+the query and a nameserver that is down look the same from the probe. Pair the rule with an
+`expected: pass` lookup against the same server when the difference matters.
+
+A `postgres` rule with `expected: fail` only passes on a denial. A statement that fails for
+another reason, such as a typo'd table name or a write refused because `read-only` is on
+(the default), is an `error`: it shows the destination was reached, but not that the role is
+without the privilege the rule asserts it does not have.
 
 ## Links
 

@@ -5,8 +5,9 @@
 ### Upgrade notes
 
 - **`expected: fail` on `dns`, `postgres` and `postgres-grants` rules can report different results too** ([#360](https://github.com/hardbyte/netchecks/issues/360)). These rules now classify the failure the way `http` and `tcp` do:
-  - `dns`: `pass` for `NXDOMAIN`, for a refused query and for a timeout; `error` for any other resolver failure.
-  - `postgres`: `error` when the hostname does not resolve; `pass` when the connection was refused or timed out, and when the server rejected the statement.
+  - `dns`: `pass` for `NXDOMAIN`, for a `REFUSED` answer and for a timeout; `error` for any other resolver failure, such as `SERVFAIL`. A refusal is matched on the response code rather than the exception text, which quotes the query name.
+  - `postgres`: `pass` when the connection was refused, timed out or could not be routed, and when the server rejected the statement with `SQLSTATE 42501` (insufficient privilege).
+  - **Any other server error is now `error`**, including a rejected login, a missing database, a typo'd table, a syntax error, a statement timeout, and a write refused because the session is `read-only`. Those used to pass, which hid the most serious false pass: a role that does have the privilege the rule expected it to lack.
   - `postgres-grants`: `error` whenever the check could not run, so a rule never reports on privileges it did not look at.
   A DNS timeout is treated as blocked, as `tcp` treats one, because a policy that drops the query and a nameserver that is down look the same. Pair it with an `expected: pass` lookup against the same server when the difference matters.
 - **`expected: fail` on `http` and `tcp` rules can report different results.** These rules used to pass whenever the check did not succeed, so a mistyped hostname or a 403 from a reachable server looked the same as a blocked connection. Without a custom validation rule they now report:
@@ -22,7 +23,7 @@
 
 - **JSON request bodies** for HTTP checks ([#352](https://github.com/hardbyte/netchecks/issues/352)): set `json` on an HTTP rule in the CLI configuration or a `NetworkAssertion`, or pass `--json` to `netcheck http`. Templates in the body keep their types, so numbers, booleans, nulls, objects and arrays are sent as such.
 - The request body, and the response headers, body and error details of a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
-- `http` and `tcp` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.
+- `http`, `tcp`, `dns`, `postgres` and `postgres-grants` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.
 - Results of `expected: fail` rules explain a `fail` or `error` in `message`, which the operator copies into the PolicyReport.
 - A validation pattern or template whose `parse_json`, `parse_yaml` or `b64decode` call fails no longer writes a warning to stderr. The warning could quote the input, and it mixed with the JSON results in the probe pod's log.
 - `--should-fail -v` no longer prints that a check worked when it failed as expected, and the reverse.

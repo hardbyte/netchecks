@@ -28,23 +28,34 @@ GRANTABLE_PRIVILEGES = {
 }
 
 # libpq reports a failed connection as a message, and psycopg keeps the socket error out
-# of the exception chain, so these are the only signal available for a refused or timed
-# out connection. Anything else stays inconclusive: it says nothing about the path.
+# of the exception chain, so these are the only signal available for a refused, unroutable
+# or timed out connection. Anything else stays inconclusive: it says nothing about the path.
 _BLOCKED_CONNECTION_MESSAGES = (
     "connection refused",
     "connection timed out",
+    "no route to host",
+    "network is unreachable",
     "timeout expired",
 )
+
+# The only server error that says what an `expected: fail` rule asserts: the role lacks the
+# privilege the query needs.
+_INSUFFICIENT_PRIVILEGE = "42501"
 
 
 def _classify_postgres_failure(error: BaseException) -> Outcome:
     """Classify why a Postgres check did not succeed.
 
-    A server that rejects the statement answered it, so the destination was reached. A
-    failure before that is a connection error, classified the way tcp classifies one.
+    A server that rejects the statement answered it, so the destination was reached. Only
+    `insufficient_privilege` (42501) is a denial, though: any other server error, such as a
+    typo'd table, a syntax error, a statement timeout, a rejected login or a write refused
+    because the session is read-only, means the check failed for a reason of its own and
+    says nothing about whether the destination is blocked. A failure before the server
+    answered is a connection error, classified the way tcp classifies one.
     """
-    if getattr(error, "sqlstate", None) is not None:
-        return Outcome.reached
+    sqlstate = getattr(error, "sqlstate", None)
+    if sqlstate is not None:
+        return Outcome.reached if sqlstate == _INSUFFICIENT_PRIVILEGE else Outcome.inconclusive
     cause: BaseException | None = error
     while cause is not None:
         if isinstance(cause, OSError):
