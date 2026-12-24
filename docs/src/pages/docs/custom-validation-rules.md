@@ -126,6 +126,7 @@ more difficult! To include them set `disableRedaction` to `true` in the NetworkA
 - `A` - the `A` records returned by the DNS query
 - `canonical_name` - the canonical name returned by the DNS query
 - `expiration` - the expiration time of the DNS record
+- `outcome` (unreleased) - `reached`, `blocked` or `inconclusive`, see [below](#dns-and-postgre-sql)
 
 
 ### Common
@@ -172,9 +173,9 @@ In the same way, use `data['status-code'] == 200 && parse_json(data.body).debug 
 JSON body.
 
 {% callout title="Known limitation" type="warning" %}
-A `dns` or `postgres` rule with `expected: fail` still passes if the check failed for an unrelated reason, such as a
-DNS server failure or a wrong database password. With `expected: pass`, a pattern such as `data.success == false` has the
-same problem. Assert on `data['response-code']` or `data.sqlstate` with `expected: pass` instead.
+With `expected: pass`, a `dns` or `postgres` pattern such as `data.success == false` is also true if the check failed for
+an unrelated reason, such as a wrong password. Assert on `data['response-code']` or `data.sqlstate` instead, or use
+`expected: fail`.
 {% /callout %}
 
 `expected` must be `pass` or `fail`, and defaults to `pass`. The Kubernetes API server rejects a `NetworkAssertion` with
@@ -226,28 +227,26 @@ assert that response directly:
         pattern: "data['status-code'] == 403"
 ```
 
-## Asserting that a lookup, query or grant is refused
+### DNS and PostgreSQL
 
-`dns`, `postgres` and `postgres-grants` rules record an `outcome` too, with meanings of their own:
+`dns`, `postgres` and `postgres-grants` rules record an `outcome` too. Without a pattern, `expected: fail` gives:
 
-| Check | Outcome | Meaning | Result |
+| Check | Situation | Outcome | Result |
 | --- | --- | --- | --- |
-| `dns` | `blocked` | the name did not resolve (`NXDOMAIN`), the server refused the query (`REFUSED`), or the query timed out | `pass` |
-| `dns` | `reached` | the server answered `NOERROR` | `fail` |
-| `dns` | `inconclusive` | any other resolver failure, such as `SERVFAIL` | `error` |
-| `postgres` | `blocked` | the connection was refused, timed out, or could not be routed | `pass` |
-| `postgres` | `reached` | the server rejected the statement because the role lacks the privilege (`SQLSTATE 42501`) | `pass` |
-| `postgres` | `inconclusive` | the hostname did not resolve, the login or database was rejected, or the server answered with any other error, such as a syntax error or a statement timeout | `error` |
-| `postgres-grants` | `inconclusive` | the check could not run, so it never looked at the privileges | `error` |
+| `dns` | The lookup timed out, was refused (`REFUSED`), or the name doesn't exist (`NXDOMAIN`) | `blocked` | `pass` |
+| `dns` | The name was resolved | `reached` | `fail` |
+| `dns` | Anything else, such as `SERVFAIL` or a name without an `A` record | `inconclusive` | `error` |
+| `postgres` | No connection could be made: it timed out, was refused or was rejected by the network | `blocked` | `pass` |
+| `postgres` | The role lacks a privilege that the query needs (`SQLSTATE` 42501) | `reached` | `pass` |
+| `postgres` | The query succeeded | `reached` | `fail` |
+| `postgres` | Anything else, such as a hostname that doesn't resolve, a rejected login, a mistyped table name, or a write that `read-only` prevented | `inconclusive` | `error` |
+| `postgres-grants` | The privileges were checked, and there are violations | `reached` | `pass` |
+| `postgres-grants` | The privileges were checked, and there are no violations | `reached` | `fail` |
+| `postgres-grants` | The privileges couldn't be checked | `inconclusive` | `error` |
 
-A DNS timeout counts as `blocked` for the same reason a TCP timeout does: a policy that drops
-the query and a nameserver that is down look the same from the probe. Pair the rule with an
-`expected: pass` lookup against the same server when the difference matters.
-
-A `postgres` rule with `expected: fail` only passes on a denial. A statement that fails for
-another reason, such as a typo'd table name or a write refused because `read-only` is on
-(the default), is an `error`: it shows the destination was reached, but not that the role is
-without the privilege the rule asserts it does not have.
+A nameserver that is down also times out, and a mistyped hostname gives `NXDOMAIN`. Pair the rule with an
+`expected: pass` lookup to tell them apart. A PostgreSQL server that accepts connections but never answers counts as
+`blocked`. Add a `tcp` rule if you need to know that the connection itself is blocked.
 
 ## Proving that a blocked destination is up
 

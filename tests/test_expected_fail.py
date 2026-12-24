@@ -6,6 +6,7 @@ import json
 import socket
 import threading
 from typing import ClassVar
+from unittest.mock import MagicMock
 
 import dns.exception
 import dns.message
@@ -191,10 +192,6 @@ def test_cli_describes_blocked_reached_and_inconclusive(http_server, closed_port
     assert status == "error"
     assert "Inconclusive" in stderr
 
-# --- dns and postgres -------------------------------------------------------
-# `expected: fail` used to pass on any failure for these types, so a mistyped
-# hostname or a nameserver that was down looked like a blocked destination.
-
 
 @pytest.fixture
 def dns_raises(monkeypatch):
@@ -205,189 +202,206 @@ def dns_raises(monkeypatch):
             def resolve(self, *args, **kwargs):
                 raise error
 
-        monkeypatch.setattr(dns.resolver, "get_default_resolver", lambda: StubResolver())
+        monkeypatch.setattr(dns.resolver, "get_default_resolver", StubResolver)
 
     return install
 
 
-def no_nameservers_error(*rcodes: int, qname: str = "example.com") -> dns.resolver.NoNameservers:
-    """The error dnspython raises when every nameserver failed, one entry per response code."""
-    query = dns.message.make_query(qname, "A")
+def dns_attempts(*attempts, host="example.com"):
+    """What dnspython records for each nameserver: a response with an rcode, or an exception."""
+    query = dns.message.make_query(host, "A")
     errors = []
-    for rcode in rcodes:
-        response = dns.message.make_response(query)
-        response.set_rcode(rcode)
-        errors.append(("127.0.0.1", False, 53, dns.rcode.to_text(rcode), response))
+    for attempt in attempts:
+        response = None
+        if isinstance(attempt, dns.rcode.Rcode):
+            response = dns.message.make_response(query)
+            response.set_rcode(attempt)
+            attempt = dns.rcode.to_text(attempt)
+        errors.append(("192.0.2.53", False, 53, attempt, response))
+    return query, errors
+
+
+def no_nameservers(*attempts, **kwargs):
+    query, errors = dns_attempts(*attempts, **kwargs)
     return dns.resolver.NoNameservers(request=query, errors=errors)
 
 
-def test_dns_nxdomain_is_blocked(dns_raises):
-    dns_raises(dns.resolver.NXDOMAIN())
-    result = run_rule(type="dns", host="no-such-name.example", server="127.0.0.1")
-    assert result["data"]["outcome"] == "blocked"
-    assert result["status"] == "pass"
+def lifetime_timeout(*attempts):
+    return dns.resolver.LifetimeTimeout(timeout=1, errors=dns_attempts(*attempts)[1])
 
 
-def test_dns_timeout_is_blocked(dns_raises):
-    dns_raises(dns.exception.Timeout())
-    result = run_rule(type="dns", host="example.com", server="127.0.0.1")
-    assert result["data"]["outcome"] == "blocked"
-    assert result["status"] == "pass"
+DNS_TIMEOUT = dns.exception.Timeout()
 
 
-def test_dns_server_failure_is_inconclusive(dns_raises):
-    dns_raises(dns.resolver.NoNameservers("SERVFAIL"))
-    result = run_rule(type="dns", host="example.com", server="127.0.0.1")
-    assert result["data"]["outcome"] == "inconclusive"
-    assert result["status"] == "error"
-    assert "Inconclusive" in result["message"]
+@pytest.mark.parametrize(
+    ("error", "outcome", "status"),
+    [
+        (dns.resolver.NXDOMAIN(), "blocked", "pass"),
+        (dns.exception.Timeout(), "blocked", "pass"),
+        (lifetime_timeout(DNS_TIMEOUT, DNS_TIMEOUT), "blocked", "pass"),
+        (lifetime_timeout(dns.rcode.SERVFAIL, DNS_TIMEOUT), "inconclusive", "error"),
+        (no_nameservers(dns.rcode.REFUSED), "blocked", "pass"),
+        (no_nameservers(dns.rcode.SERVFAIL), "inconclusive", "error"),
+        (
+            no_nameservers(dns.rcode.REFUSED, dns.rcode.SERVFAIL),
+            "inconclusive",
+            "error",
+        ),
+        # The text of the error quotes the hostname
+        (
+            no_nameservers(dns.rcode.SERVFAIL, host="REFUSED.example.com"),
+            "inconclusive",
+            "error",
+        ),
+        (
+            no_nameservers(PermissionError(errno.EPERM, "not permitted")),
+            "blocked",
+            "pass",
+        ),
+        (
+            no_nameservers(OSError(errno.EADDRNOTAVAIL, "bad source")),
+            "inconclusive",
+            "error",
+        ),
+        (dns.resolver.NoNameservers(), "inconclusive", "error"),
+        (dns.resolver.NoAnswer(response=dns.message.make_query("example.com", "A")), "inconclusive", "error"),
+    ],
+)
+def test_dns_failure(dns_raises, error, outcome, status):
+    dns_raises(error)
+    result = run_rule(type="dns", host="example.com")
+    assert result["data"]["outcome"] == outcome
+    assert result["status"] == status
 
 
-def test_dns_refused_answer_is_blocked(dns_raises):
-    dns_raises(no_nameservers_error(dns.rcode.REFUSED))
-    result = run_rule(type="dns", host="example.com", server="127.0.0.1")
-    assert result["data"]["outcome"] == "blocked"
-    assert result["status"] == "pass"
+def test_dns_answer_means_not_blocked(monkeypatch):
+    # Too slow for the default rule, which is not the same as blocked
+    data = {"response-code": "NOERROR", "A": ["192.0.2.1"], "outcome": "reached"}
+    slow = {**data, "startTimestamp": "2026-01-01T00:00:00Z", "endTimestamp": "2026-01-01T00:00:20Z"}
+    monkeypatch.setattr("netcheck.runner.dns_lookup_check", lambda **kwargs: {"spec": {}, "data": dict(slow)})
+    result = run_rule(type="dns", host="example.com")
+    assert result["status"] == "fail"
+    assert "NOERROR" in result["message"]
+
+    # The CLI passes the default rule explicitly
+    result = runner.invoke(app, ["dns", "--host", "example.com", "--should-fail"])
+    assert json.loads(result.stdout)["status"] == "fail"
 
 
-def test_dns_refused_in_the_query_name_is_not_a_refusal(dns_raises):
-    # The exception text quotes the query name, so matching on the text passed this case.
-    dns_raises(no_nameservers_error(dns.rcode.SERVFAIL, qname="REFUSED.example.com"))
-    result = run_rule(type="dns", host="REFUSED.example.com", server="127.0.0.1")
-    assert "REFUSED.example.com" in result["data"]["exception"]
-    assert result["data"]["outcome"] == "inconclusive"
-    assert result["status"] == "error"
+@pytest.fixture
+def query_raises(monkeypatch):
+    def install(error):
+        def fail(**kwargs):
+            raise error
+
+        monkeypatch.setattr("netcheck.checks.postgres._execute_query", fail)
+
+    return install
 
 
-def test_dns_refusal_from_only_one_nameserver_is_inconclusive(dns_raises):
-    dns_raises(no_nameservers_error(dns.rcode.REFUSED, dns.rcode.SERVFAIL))
-    result = run_rule(type="dns", host="example.com", server="127.0.0.1")
-    assert result["data"]["outcome"] == "inconclusive"
-    assert result["status"] == "error"
+POSTGRES_RULE = {"type": "postgres", "dsn": "postgresql://user:pass@127.0.0.1:5432/db", "query": "select 1"}
 
 
 def test_postgres_connection_refused_is_blocked(closed_port):
-    result = run_rule(
-        type="postgres",
-        dsn=f"postgresql://user:pass@127.0.0.1:{closed_port}/db",
-        query="select 1",
-    )
+    result = run_rule(type="postgres", dsn=f"postgresql://user:pass@127.0.0.1:{closed_port}/db", query="select 1")
     assert result["data"]["outcome"] == "blocked"
     assert result["status"] == "pass"
 
 
 def test_postgres_unresolvable_host_is_inconclusive(unresolvable):
-    result = run_rule(
-        type="postgres",
-        dsn="postgresql://user:pass@typo.example:5432/db",
-        query="select 1",
-    )
+    result = run_rule(type="postgres", dsn="postgresql://user:pass@typo.example:5432/db", query="select 1")
     assert result["data"]["outcome"] == "inconclusive"
     assert result["status"] == "error"
 
 
-def test_postgres_denied_query_still_passes(monkeypatch):
-    def deny(**kwargs):
-        raise psycopg.errors.InsufficientPrivilege("permission denied for table secrets")
-
-    monkeypatch.setattr("netcheck.checks.postgres._execute_query", deny)
-    result = run_rule(
-        type="postgres",
-        dsn="postgresql://user:pass@127.0.0.1:5432/db",
-        query="select * from secrets",
-    )
+def test_postgres_denied_query_passes(query_raises):
+    query_raises(psycopg.errors.InsufficientPrivilege("permission denied for table secrets"))
+    result = run_rule(**POSTGRES_RULE)
     assert result["data"]["outcome"] == "reached"
     assert result["status"] == "pass"
 
 
-def test_postgres_grants_failure_is_inconclusive(monkeypatch):
-    def fail(*args, **kwargs):
-        raise psycopg.OperationalError("connection failed")
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.errors.ReadOnlySqlTransaction("cannot execute INSERT in a read-only transaction"),
+        psycopg.errors.UndefinedTable('relation "secerts" does not exist'),
+        psycopg.errors.SyntaxError('syntax error at or near "slect"'),
+        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+    ],
+)
+@pytest.mark.parametrize("validate", [{}, {"pattern": "data.success == true"}])
+def test_postgres_other_server_errors_are_inconclusive(query_raises, error, validate):
+    query_raises(error)
+    result = run_rule(**POSTGRES_RULE, validate=validate)
+    assert result["data"]["outcome"] == "inconclusive"
+    assert result["status"] == "error"
+    assert "the server's error" in result["message"]
+    assert error.sqlstate in result["message"]
 
-    monkeypatch.setattr("netcheck.checks.postgres.psycopg.connect", fail)
+
+# psycopg and libpq messages, as produced by real connections
+AT = 'connection to server at "db.example" (192.0.2.1), port 5432 failed: '
+AT_IPV6 = 'connection to server at "db.example" (2001:db8::1), port 5432 failed: '
+HINT = "\n\tIs the server running on that host and accepting TCP/IP connections?"
+BAD_LOGIN = 'FATAL:  password authentication failed for user "probe"'
+SEVERAL = "\nMultiple connection attempts failed. All failures were:\n"
+
+
+@pytest.mark.parametrize(
+    ("message", "outcome"),
+    [
+        (f"connection failed: {AT}Connection refused{HINT}", "blocked"),
+        (f"connection failed: {AT}Connection refused (0x0000274D/10061){HINT}", "blocked"),
+        (f"connection failed: {AT}No route to host{HINT}", "blocked"),
+        (f"connection is bad: {AT}Network is unreachable{HINT}", "blocked"),
+        (f"connection is bad: {AT}Permission denied{HINT}", "blocked"),
+        ("connection timeout expired", "blocked"),
+        (f"connection failed: {AT}{BAD_LOGIN}", "inconclusive"),
+        (f'connection failed: {AT}FATAL:  database "connection refused" does not exist', "inconclusive"),
+        (f"connection failed: {AT}server closed the connection unexpectedly", "inconclusive"),
+        ('connection is bad: connection to server on socket "/s" failed: Permission denied', "inconclusive"),
+        ("connection is bad: no error details available", "inconclusive"),
+        # Several addresses, of which one answered
+        (
+            (
+                f"connection failed: {AT}{BAD_LOGIN}{SEVERAL}"
+                f"- host: 'db.example': connection is bad: {AT_IPV6}Network is unreachable{HINT}\n"
+                f"- host: 'db.example': connection failed: {AT}{BAD_LOGIN}"
+            ),
+            "inconclusive",
+        ),
+        (
+            (
+                f"connection timeout expired{SEVERAL}"
+                f"- host: 'db.example': connection is bad: {AT_IPV6}Network is unreachable{HINT}\n"
+                "- host: 'db.example': connection timeout expired"
+            ),
+            "blocked",
+        ),
+    ],
+)
+def test_postgres_connection_error(query_raises, message, outcome):
+    query_raises(psycopg.OperationalError(message))
+    result = run_rule(**POSTGRES_RULE)
+    assert result["data"]["outcome"] == outcome
+    assert result["status"] == ("pass" if outcome == "blocked" else "error")
+    assert ("the server's error" in result.get("message", "")) == ("FATAL" in message)
+
+
+def test_postgres_grants_failure_is_inconclusive(closed_port):
     result = run_rule(
         type="postgres-grants",
-        dsn="postgresql://user:pass@127.0.0.1:5432/db",
+        dsn=f"postgresql://user:pass@127.0.0.1:{closed_port}/db",
         rules=[{"name": "no-writes", "mode": "deny", "objects": {"type": "table"}, "privileges": ["INSERT"]}],
     )
     assert result["data"]["outcome"] == "inconclusive"
     assert result["status"] == "error"
 
 
-@pytest.mark.parametrize(
-    ("error", "outcome", "status"),
-    [
-        (psycopg.errors.InsufficientPrivilege("permission denied for table secrets"), "reached", "pass"),
-        (
-            psycopg.errors.ReadOnlySqlTransaction("cannot execute INSERT in a read-only transaction"),
-            "inconclusive",
-            "error",
-        ),
-        (psycopg.errors.UndefinedTable('relation "secerts" does not exist'), "inconclusive", "error"),
-        (psycopg.errors.SyntaxError('syntax error at or near "slect"'), "inconclusive", "error"),
-        (psycopg.errors.QueryCanceled("canceling statement due to statement timeout"), "inconclusive", "error"),
-        (psycopg.errors.InvalidPassword('password authentication failed for user "probe"'), "inconclusive", "error"),
-        (psycopg.errors.InvalidCatalogName('database "probe" does not exist'), "inconclusive", "error"),
-    ],
-)
-def test_postgres_expected_fail_passes_only_on_a_denial(monkeypatch, error, outcome, status):
-    def raise_error(**kwargs):
-        raise error
-
-    monkeypatch.setattr("netcheck.checks.postgres._execute_query", raise_error)
-    result = run_rule(
-        type="postgres",
-        dsn="postgresql://user:pass@127.0.0.1:5432/db",
-        query="select 1",
-    )
-    assert result["data"]["outcome"] == outcome
-    assert result["status"] == status
-    if status == "error":
-        # The server answered, so the message must not say the path is unknown.
-        assert "The server answered with an error" in result["message"]
-        assert "Inconclusive, could not tell" not in result["message"]
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        'connection to server at "10.0.0.1", port 5432 failed: Connection refused',
-        (
-            'connection to server at "10.0.0.1", port 5432 failed: No route to host\n'
-            "\tIs the server running on that host and accepting TCP/IP connections?"
-        ),
-        (
-            'connection to server at "10.0.0.1", port 5432 failed: Network is unreachable\n'
-            "\tIs the server running on that host and accepting TCP/IP connections?"
-        ),
-        'connection to server at "10.0.0.1", port 5432 failed: timeout expired',
-    ],
-)
-def test_postgres_unroutable_connection_is_blocked(monkeypatch, message):
-    def fail(**kwargs):
-        raise psycopg.OperationalError(message)
-
-    monkeypatch.setattr("netcheck.checks.postgres._execute_query", fail)
-    result = run_rule(
-        type="postgres",
-        dsn="postgresql://user:pass@127.0.0.1:5432/db",
-        query="select 1",
-    )
-    assert result["data"]["outcome"] == "blocked"
-    assert result["status"] == "pass"
-
-
-def test_postgres_chained_socket_error_is_classified_like_tcp(monkeypatch):
-    def fail(**kwargs):
-        error = psycopg.OperationalError("connection failed")
-        error.__cause__ = OSError(errno.EHOSTUNREACH, "No route to host")
-        raise error
-
-    monkeypatch.setattr("netcheck.checks.postgres._execute_query", fail)
-    result = run_rule(
-        type="postgres",
-        dsn="postgresql://user:pass@127.0.0.1:5432/db",
-        query="select 1",
-    )
-    assert result["data"]["outcome"] == "blocked"
+def test_postgres_grants_violation_still_passes(monkeypatch):
+    monkeypatch.setattr("netcheck.checks.postgres.psycopg.connect", MagicMock())
+    monkeypatch.setattr("netcheck.checks.postgres._evaluate_grant_rule", lambda *args: [{"rule": "r"}])
+    result = run_rule(type="postgres-grants", dsn="postgresql://", rules=[{"name": "r"}])
+    assert result["data"]["outcome"] == "reached"
     assert result["status"] == "pass"
