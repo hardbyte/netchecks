@@ -63,6 +63,8 @@ spec:
               value: {{ .Values.probeConfig.image.tag | default .Chart.AppVersion | quote }}
             - name: PROBE_IMAGE_PULL_POLICY
               value: {{ .Values.probeConfig.image.pullPolicy | quote }}
+            - name: PROBE_POD_CONFIG
+              value: {{ pick .Values.probeConfig "podSecurityContext" "securityContext" "imagePullSecrets" "podAnnotations" "nodeSelector" "tolerations" "affinity" | toJson | quote }}
             {{- with .Values.probeConfig.resources }}
             - name: PROBE_RESOURCES
               value: {{ toJson . | quote }}

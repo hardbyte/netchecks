@@ -109,7 +109,27 @@ probeConfig:
 #      cpu: "20m"
 #      memory: "64Mi"
 
+  # The settings below apply to every probe pod. A NetworkAssertion can override
+  # annotations, nodeSelector, tolerations and affinity in `spec.template`, but
+  # not the security contexts.
+
+  # Secrets with registry credentials. They must exist in the namespace of each
+  # NetworkAssertion.
   imagePullSecrets: []
+
+  # The defaults meet the `restricted` Pod Security Standard. To remove one of
+  # them, set it to null.
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
 
 #  serviceAccount:
 #    # Specifies whether a service account should be created
