@@ -35,6 +35,8 @@ annotations:
       description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
     - kind: added
       description: "probeConfig.startDelaySeconds (5) gives network policies time to apply before the first check, and probeConfig.activeDeadlineSeconds (900) limits how long a run can take."
+    - kind: added
+      description: "probeConfig.recheckDelaySeconds (10) sets how long a probe waits before it checks blocked destinations again. 0 turns this off."
     - kind: changed
       description: "probeConfig.resources has small default requests, so that probes don't stop a HorizontalPodAutoscaler that selects them."
     - kind: changed

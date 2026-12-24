@@ -177,11 +177,18 @@ These settings control the timing of all probes:
 | Helm value | Description | Default |
 | --- | --- | --- |
 | `probeConfig.startDelaySeconds` | How long a probe waits before its first check | `5` |
+| `probeConfig.recheckDelaySeconds` | How long a probe waits, after its last check, before it checks blocked destinations again. `0` turns this off | `10` |
 | `probeConfig.activeDeadlineSeconds` | How long a run can take, including retries | `900` |
 
 Network plugins often start a pod a moment before they apply its network policies. A check in between can reach a
 destination that is blocked for every other pod with the same labels. Increase the delay if results differ between
 runs, for example on a busy cluster.
+
+The reverse happens too: a pod can be isolated before the rules that allow its traffic are applied, and access that is
+allowed then looks blocked. A probe therefore checks the destinations of `http` and `tcp` rules that passed because they
+were blocked a second time, and reports the second result. `data.attempts` is `2` for those. A
+[control](custom-validation-rules#proving-that-a-blocked-destination-is-up) doesn't detect this, because it runs in
+another pod.
 
 A run that reaches the deadline is stopped, for example because its pod can't be scheduled or its image can't be
 pulled. Every rule is then reported as `error`. A scheduled run is skipped while the previous one is still running.

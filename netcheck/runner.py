@@ -79,11 +79,15 @@ def run_from_config(
     verbose: bool = False,
     include_context: bool = False,
     start_delay: int = 0,
+    recheck_delay: int = 0,
 ):
     """
     Run every rule of a configuration, after checking that all of them are valid.
 
     `start_delay` is how many seconds to wait before the first check.
+
+    `recheck_delay` is how many seconds to wait, once every check has run, before repeating the ones
+    that passed because their destination was blocked. They aren't repeated if it is 0.
     """
     if verbose:
         err_console.print(f"Loaded {len(netchecks_config['assertions'])} assertions")
@@ -147,26 +151,53 @@ def run_from_config(
     if start_delay:
         time.sleep(start_delay)
 
+    def run_rule(rule):
+        return check_individual_assertion(
+            rule["type"],
+            rule,
+            err_console=err_console,
+            validation_rule=rule.get("validation") or rule.get("validate", {}).get("pattern"),
+            validation_context=context,
+            verbose=verbose,
+            include_context=include_context,
+        )
+
     # Run each test
     for assertion in netchecks_config["assertions"]:
         assertion_results = []
         if verbose:
             err_console.print(f"Running tests for assertion '{assertion['name']}'")
         for rule in assertion["rules"]:
-            result = check_individual_assertion(
-                rule["type"],
-                rule,
-                err_console=err_console,
-                validation_rule=rule.get("validation") or rule.get("validate", {}).get("pattern"),
-                validation_context=context,
-                verbose=verbose,
-                include_context=include_context,
-            )
-            assertion_results.append(result)
+            assertion_results.append(run_rule(rule))
 
         overall_results["assertions"].append({"name": assertion["name"], "results": assertion_results})
 
+    if recheck_delay:
+        _repeat_blocked_checks(netchecks_config, overall_results, run_rule, recheck_delay)
+
     return overall_results
+
+
+def _repeat_blocked_checks(netchecks_config: dict, overall_results: dict, run_rule, delay: int):
+    """
+    Replace results that passed because the destination was blocked with those of a second attempt.
+
+    A network plugin can isolate a new pod before it applies the rules that allow its traffic. Until
+    then, a destination that every other pod with the same labels can reach looks blocked.
+    """
+    blocked = [
+        (rule, results, i)
+        for assertion, output in zip(netchecks_config["assertions"], overall_results["assertions"], strict=True)
+        for results in [output["results"]]
+        for i, rule in enumerate(assertion["rules"])
+        if results[i]["status"] == "pass" and results[i]["data"].get("outcome") == Outcome.blocked
+    ]
+    if not blocked:
+        return
+    time.sleep(delay)
+    for rule, results, i in blocked:
+        results[i] = run_rule(rule)
+        results[i]["data"]["attempts"] = 2
 
 
 def check_individual_assertion(
