@@ -11,6 +11,11 @@
 - Rules with a custom `validate.pattern` keep their results, except that inconclusive checks are now `error` instead of `pass`. To keep asserting on a response such as a 404, add a pattern: `data['status-code'] in [200, 201]` reproduces the old behavior.
 - If you alert on failed PolicyReport results, alert on `error` as well.
 - Namespaces that block DNS should use an IP address in `expected: fail` rules. The compliance examples now do.
+- **Probe pods no longer run as root.** They run as user 1000 with a read-only filesystem and no capabilities, which the `restricted` Pod Security Standard requires. This can affect you if:
+  - you pin `probeConfig.image.tag` to 0.10.0 or earlier, whose image runs as root. Upgrade the image, or set `probeConfig.podSecurityContext.runAsUser: 1000`;
+  - you mount a Secret or ConfigMap with a restrictive `defaultMode` such as `0400`. Leave it out, or set `probeConfig.podSecurityContext.fsGroup`.
+- **`probeConfig` settings that were ignored now apply**: `imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity`. Check your Helm values for leftovers.
+- **A `NetworkAssertion` that shares its name with an unrelated ConfigMap, Job, CronJob or PolicyReport now reports `NameConflict`** and doesn't run. Earlier versions overwrote or deleted that object. Rename the assertion.
 - **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead. A `json` field was ignored too, and is now sent.
 
 ### CLI
@@ -27,7 +32,21 @@
 - **A crashed probe no longer leaves an old `pass` in place.** The operator only looked at probe pods that succeeded, so when a later run crashed, the PolicyReport and status kept the previous result. Once the probe Job has used up its retries, every rule is now reported as `error` with the exit code and the pod to check for logs. If you alert on failed PolicyReport results, alert on `error` as well.
 - A `NetworkAssertion` whose probe crashed now has the status reason `ProbeFailed` instead of staying `Progressing`. While the Job is being retried, the status message describes the last failure ([#42](https://github.com/hardbyte/netchecks/issues/42)).
 - `status.summary` no longer keeps counts from earlier runs, such as `{"pass": 1, "fail": 1}` for a single rule that went from passing to failing.
+- **The operator no longer changes objects it doesn't own.** A `NetworkAssertion` used to delete an unrelated Job or CronJob with the same name, and overwrite a ConfigMap, CronJob or PolicyReport. A conflict is now reported with the status reason `NameConflict`, before anything is created.
+- Only Jobs created for an assertion are used as its results. Any Job with matching labels was accepted before, including one left over from a deleted assertion with the same name.
+- **Results are tied to the spec that produced them.** After a scheduled assertion was edited, the result of its previous spec was still published as current. The status is now `Progressing` until the new spec has run, and the PolicyReport has a `netchecks.io/spec-generation` annotation with the generation it was made from.
+- Probe pods meet the `restricted` Pod Security Standard, so probes can run in namespaces that enforce it. The new Helm values `probeConfig.podSecurityContext` and `probeConfig.securityContext` change this.
+- Services never send traffic to probe pods. A probe with a workload's labels used to become a ready endpoint of that workload's Services while it ran.
+- `spec.template.spec.tolerations` and `affinity` are applied to probe pods.
+- Probe pods have a `netchecks.io/assertion` label, which the template can't override. The results of a scheduled assertion are now found even if its template sets `app.kubernetes.io/name` or `app.kubernetes.io/instance`.
+- Deleting a one-time Job after a spec change also deletes its pods. They were left behind, and creating the new Job could fail and be retried.
+- A name that is too long for a Job or CronJob is reported as `InvalidSpec`.
 - `spec.template.spec.runtimeClassName` is applied to probe pods, so probes can run under the same runtime as the workload they stand in for, such as gVisor or Kata Containers. It was ignored before.
+
+### Helm Chart
+
+- `probeConfig.imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity` are passed to the operator. They had no effect before.
+- Chart version bumped to **0.6.0**.
 
 ## 0.11.0
 

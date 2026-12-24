@@ -26,7 +26,7 @@ annotations:
     - kind: security
       description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
     - kind: changed
-      description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.11.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
+      description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
     - kind: fixed
       description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
   artifacthub.io/category: security
