@@ -157,3 +157,26 @@ def test_updates_only_change_what_the_operator_sets(netchecks, k8s_namespace):
     assert versions == [get(k8s_namespace, f"{kind}/{name}")["metadata"]["resourceVersion"] for kind in kinds]
 
     kubectl(f"delete networkassertion/{name} -n {k8s_namespace} --timeout=30s")
+
+
+def test_edit_that_kubernetes_rejects_replaces_the_old_pass(netchecks, k8s_namespace):
+    def assertion(name, **spec):
+        return network_assertion(k8s_namespace, name, [tcp_rule()], **spec)
+
+    kubectl("apply -f -", [assertion("bad-schedule", schedule="* * * * *"), assertion("bad-label")])
+    for name in ("bad-schedule", "bad-label"):
+        wait_for_reason(k8s_namespace, name, "ProbeComplete", timeout=120)
+
+    template = {"metadata": {"labels": {"app": "not valid"}}}
+    edited = [assertion("bad-schedule", schedule="not a cron"), assertion("bad-label", template=template)]
+    kubectl("apply -f -", edited)
+    for name in ("bad-schedule", "bad-label"):
+        wait_for_reason(k8s_namespace, name, "ProbeRejected")
+        report = get(k8s_namespace, f"policyreport/{name}")
+        assert [entry["result"] for entry in report["results"]] == ["error"]
+        assert report["metadata"]["annotations"][GENERATION] == "2"
+
+    # Correcting the assertion gives it results again
+    kubectl("apply -f -", assertion("bad-label"))
+    wait_for_reason(k8s_namespace, "bad-label", "ProbeComplete")
+    kubectl("delete --timeout=30s -f -", edited)
