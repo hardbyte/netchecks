@@ -1,0 +1,210 @@
+import json
+
+import pytest
+
+from .conftest import IMAGE_TAG
+from .helpers import kubectl, wait_until
+
+IMAGE = f"ghcr.io/hardbyte/netchecks:{IMAGE_TAG}"
+API_SERVER = {"name": "k8s-api", "tcp": {"host": "kubernetes.default.svc", "port": 443}}
+
+
+def deployment(namespace, name, replicas=0, **container):
+    labels = {"app": name}
+    return {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": {
+            "replicas": replicas,
+            "selector": {"matchLabels": labels},
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": {"containers": [{"name": "main", "image": IMAGE, **container}]},
+            },
+        },
+    }
+
+
+def database(namespace):
+    """A server that only accepts connections from pods with the label app=orders."""
+    server = deployment(namespace, "db", replicas=1, command=["python", "-m", "http.server", "5432"])
+    service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "db", "namespace": namespace},
+        "spec": {"selector": {"app": "db"}, "ports": [{"port": 5432}]},
+    }
+    policy = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "db", "namespace": namespace},
+        "spec": {
+            "podSelector": {"matchLabels": {"app": "db"}},
+            "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "orders"}}}]}],
+        },
+    }
+    return [server, service, policy]
+
+
+def source(namespace, name, kind="Deployment"):
+    return {"name": name, "namespace": namespace, "workloadRef": {"kind": kind, "name": name}}
+
+
+def network_matrix(name, sources, destinations, **spec):
+    return {
+        "apiVersion": "netchecks.io/v1alpha1",
+        "kind": "NetworkMatrix",
+        "metadata": {"name": name},
+        "spec": {"sources": sources, "destinations": destinations, **spec},
+    }
+
+
+def get_cluster_wide(resource):
+    return json.loads(kubectl(f"get {resource} -o json"))
+
+
+def wait_for_ready(name, status, reason, timeout=120):
+    """Wait until the Ready condition is about the current spec and as given, then return the matrix."""
+    matrix = {}
+
+    def is_as_expected():
+        nonlocal matrix
+        matrix = get_cluster_wide(f"networkmatrix/{name}")
+        for condition in matrix.get("status", {}).get("conditions", []):
+            if condition["type"] == "Ready":
+                return (
+                    condition["observedGeneration"] == matrix["metadata"]["generation"]
+                    and (condition["status"], condition["reason"]) == (status, reason)
+                    and matrix
+                )
+
+    try:
+        return wait_until(is_as_expected, reason, timeout)
+    except AssertionError:
+        raise AssertionError(f"{name} did not reach {reason}, last status: {matrix.get('status')}") from None
+
+
+def condition(matrix, kind):
+    return next(c["status"] for c in matrix["status"]["conditions"] if c["type"] == kind)
+
+
+def results(name):
+    report = get_cluster_wide(f"clusterpolicyreport/{name}")
+    return {(result["rule"], result["policy"]): result for result in report["results"]}
+
+
+def jobs(namespace, name):
+    return json.loads(kubectl(f"get jobs -n {namespace} -l netchecks.io/matrix={name} -o json"))["items"]
+
+
+def test_survey_shows_which_workloads_can_reach_what(netchecks, k8s_namespace):
+    workloads = [deployment(k8s_namespace, "storefront"), deployment(k8s_namespace, "orders")]
+    kubectl("apply -f -", [*workloads, *database(k8s_namespace)])
+    kubectl(f"rollout status deployment/db -n {k8s_namespace} --timeout=60s")
+
+    sources = [source(k8s_namespace, name) for name in ("storefront", "orders")]
+    host = f"db.{k8s_namespace}.svc"
+    destinations = [
+        {"name": "db", "tcp": {"host": host, "port": 5432}, "timeoutSeconds": 2},
+        {"name": "db-http", "http": {"url": f"http://{host}:5432/missing?token=secret"}, "timeoutSeconds": 2},
+        {"name": "typo", "tcp": {"host": f"typo.{k8s_namespace}.svc", "port": 5432}},
+    ]
+    missing = source(k8s_namespace, "missing", kind="StatefulSet")
+    kubectl("apply -f -", network_matrix("survey", [*sources, missing], destinations))
+
+    # A source that can't be checked doesn't keep the others from getting results
+    matrix = wait_for_ready("survey", "False", "SourcesFailed")
+    assert matrix["status"]["summary"] == {"pass": 0, "fail": 0, "warn": 2, "error": 3, "skip": 4}
+    assert condition(matrix, "UndeclaredAccess") == "True"
+    cells = results("survey")
+    assert {cell: result["result"] for cell, result in cells.items()} == {
+        ("storefront", "db"): "skip",
+        ("storefront", "db-http"): "skip",
+        ("storefront", "typo"): "skip",
+        ("orders", "db"): "warn",
+        ("orders", "db-http"): "warn",
+        ("orders", "typo"): "skip",
+        ("missing", "db"): "error",
+        ("missing", "db-http"): "error",
+        ("missing", "typo"): "error",
+    }
+    assert cells["storefront", "db"]["properties"]["outcome"] == "blocked"
+    assert cells["storefront", "typo"]["properties"]["outcome"] == "inconclusive"
+    assert cells["orders", "db-http"]["properties"]["statusCode"] == "404"
+    assert "secret" not in json.dumps(list(cells.values()))
+    assert cells["orders", "db"]["resources"] == [
+        {"apiVersion": "apps/v1", "kind": "Deployment", "namespace": k8s_namespace, "name": "orders"}
+    ]
+
+    def finished_pods():
+        pods = json.loads(kubectl(f"get pods -n {k8s_namespace} -l netchecks.io/matrix=survey -o json"))["items"]
+        return pods if all("app" not in pod["metadata"]["labels"] for pod in pods) else None
+
+    pods = wait_until(finished_pods, "the labels of the workloads to be removed")
+    assert len(pods) == 2
+    for pod in pods:
+        assert not any("kube-api-access" in volume["name"] for volume in pod["spec"]["volumes"])
+
+    # Editing the matrix starts another round, whose Jobs replace those of earlier ones
+    first_round = {job["metadata"]["name"] for job in jobs(k8s_namespace, "survey")}
+    kubectl("apply -f -", network_matrix("survey", sources, destinations[2:]))
+    matrix = wait_for_ready("survey", "True", "RoundComplete")
+    assert condition(matrix, "UndeclaredAccess") == "False"
+    assert set(results("survey")) == {("storefront", "typo"), ("orders", "typo")}
+
+    def only_the_last_round_is_left():
+        names = {job["metadata"]["name"] for job in jobs(k8s_namespace, "survey")}
+        return len(names) == 2 and not names & first_round
+
+    wait_until(only_the_last_round_is_left, "the Jobs of the first round to be deleted")
+
+    kubectl("delete networkmatrix/survey --timeout=30s")
+    wait_until(lambda: not jobs(k8s_namespace, "survey"), "the Jobs to be deleted along with the matrix")
+    kubectl("delete --timeout=60s -f -", [*workloads, *database(k8s_namespace)])
+
+
+def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):
+    workload = deployment(k8s_namespace, "client")
+    kubectl("apply -f -", workload)
+    sources = [source(k8s_namespace, "client")]
+
+    kubectl("apply -f -", network_matrix("changing", sources, [API_SERVER], suspend=True))
+    wait_for_ready("changing", "Unknown", "Suspended")
+    assert jobs(k8s_namespace, "changing") == []
+
+    kubectl("apply -f -", network_matrix("changing", sources, [API_SERVER], schedule="often"))
+    wait_for_ready("changing", "False", "InvalidSchedule")
+    assert jobs(k8s_namespace, "changing") == []
+
+    kubectl("apply -f -", network_matrix("changing", sources, [API_SERVER], schedule="0 0 1 1 *"))
+    [job] = wait_until(lambda: jobs(k8s_namespace, "changing"), "the first round to start")
+    # A Job that disappears is started again as part of the same round
+    kubectl(f"delete job/{job['metadata']['name']} -n {k8s_namespace} --timeout=30s")
+    matrix = wait_for_ready("changing", "True", "RoundComplete")
+    assert list(results("changing")) == [("client", "k8s-api")]
+
+    # A new schedule doesn't make the results outdated
+    last_round = matrix["status"]["lastRound"]
+    kubectl("apply -f -", network_matrix("changing", sources, [API_SERVER], schedule="0 0 2 1 *"))
+    matrix = wait_for_ready("changing", "True", "RoundComplete")
+    assert matrix["status"]["lastRound"] == last_round
+    assert "currentRound" not in matrix["status"]
+
+    kubectl("delete networkmatrix/changing --timeout=30s")
+    kubectl("delete --timeout=30s -f -", workload)
+
+
+@pytest.mark.parametrize(
+    "destination,message",
+    [
+        ({"name": "both", "tcp": API_SERVER["tcp"], "http": {"url": "http://a"}}, "exactly one of tcp and http"),
+        ({"name": "neither"}, "exactly one of tcp and http"),
+        ({"name": "file", "http": {"url": "file:///etc/passwd"}}, "should match"),
+        ({"name": "template", "tcp": {"host": "{{ a }}", "port": 1}}, "should match"),
+    ],
+    ids=lambda value: value["name"] if isinstance(value, dict) else "",
+)
+def test_invalid_destinations_are_rejected(netchecks, k8s_namespace, destination, message):
+    with pytest.raises(AssertionError, match=message):
+        kubectl("create -f -", network_matrix("invalid", [source(k8s_namespace, "client")], [destination]))

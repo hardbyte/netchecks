@@ -77,10 +77,14 @@ pub enum ReconcileError {
     MissingNamespace,
 
     #[error(
-        "a {kind} named \"{name}\" already exists and does not belong to this NetworkAssertion, so \
-         nothing was changed. Rename the NetworkAssertion, or delete the {kind} if it isn't needed"
+        "a {kind} named \"{name}\" already exists and does not belong to this {owner}, so \
+         nothing was changed. Rename the {owner}, or delete the {kind} if it isn't needed"
     )]
-    NameConflict { kind: &'static str, name: String },
+    NameConflict {
+        kind: &'static str,
+        name: String,
+        owner: &'static str,
+    },
 
     #[error("{kind:?} \"{name}\" from spec.workloadRef does not exist in this namespace")]
     WorkloadNotFound { kind: WorkloadKind, name: String },
@@ -874,12 +878,17 @@ fn build_cron_job(
 
 /// Labels for probe pods, and for the Jobs a CronJob creates.
 pub fn probe_labels(name: &str) -> BTreeMap<String, String> {
+    probe_labels_for(ASSERTION_LABEL, name)
+}
+
+/// Labels for a probe of the resource that `label` has the name of.
+pub fn probe_labels_for(label: &str, name: &str) -> BTreeMap<String, String> {
     let mut labels = common_labels(name);
     labels.insert(
         "app.kubernetes.io/component".to_string(),
         "probe".to_string(),
     );
-    labels.insert(ASSERTION_LABEL.to_string(), name.to_string());
+    labels.insert(label.to_string(), name.to_string());
     labels
 }
 
@@ -988,6 +997,45 @@ fn build_job_spec(
         command.push("--disable-redaction".to_string());
     }
 
+    let mut pod_template =
+        probe_pod_template(config, probe_labels(&name), command, volumes, volume_mounts);
+
+    if let Some(workload) = workload {
+        copy_network_identity(workload, &mut pod_template);
+    }
+
+    // Apply template overrides from the NetworkAssertion spec
+    if let Some(overrides) = &na.spec.template {
+        apply_template_overrides(&mut pod_template, overrides)?;
+    }
+    protect_reserved_labels(&mut pod_template, ASSERTION_LABEL, &name);
+
+    Ok(probe_job_spec(
+        pod_template,
+        config.probe_pod.active_deadline_seconds.get().into(),
+    ))
+}
+
+/// The JobSpec that runs a probe pod.
+pub fn probe_job_spec(pod_template: PodTemplateSpec, active_deadline_seconds: i64) -> JobSpec {
+    JobSpec {
+        template: pod_template,
+        backoff_limit: Some(4),
+        // A pod that can't be scheduled or started never fails by itself, and the
+        // last result would stay in place forever.
+        active_deadline_seconds: Some(active_deadline_seconds),
+        ..Default::default()
+    }
+}
+
+/// A probe pod with the operator's settings, before those of a workload are applied.
+pub fn probe_pod_template(
+    config: &OperatorConfig,
+    labels: BTreeMap<String, String>,
+    command: Vec<String>,
+    volumes: Vec<Volume>,
+    volume_mounts: Vec<VolumeMount>,
+) -> PodTemplateSpec {
     let container = Container {
         name: "netcheck".to_string(),
         image: Some(format!(
@@ -1019,9 +1067,9 @@ fn build_job_spec(
         ..Default::default()
     };
 
-    let mut pod_template = PodTemplateSpec {
+    PodTemplateSpec {
         metadata: Some(ObjectMeta {
-            labels: Some(probe_labels(&name)),
+            labels: Some(labels),
             annotations: non_empty(config.probe_pod.annotations.clone(), BTreeMap::is_empty),
             ..Default::default()
         }),
@@ -1042,26 +1090,7 @@ fn build_job_spec(
             affinity: config.probe_pod.affinity.clone(),
             ..Default::default()
         }),
-    };
-
-    if let Some(workload) = workload {
-        copy_network_identity(workload, &mut pod_template);
     }
-
-    // Apply template overrides from the NetworkAssertion spec
-    if let Some(overrides) = &na.spec.template {
-        apply_template_overrides(&mut pod_template, overrides)?;
-    }
-    protect_reserved_labels(&mut pod_template, &name);
-
-    Ok(JobSpec {
-        template: pod_template,
-        backoff_limit: Some(4),
-        // A pod that can't be scheduled or started never fails by itself, and the
-        // last result would stay in place forever.
-        active_deadline_seconds: Some(config.probe_pod.active_deadline_seconds.get().into()),
-        ..Default::default()
-    })
 }
 
 /// `None` for an empty collection, so that the field is left out of the pod.
@@ -1069,18 +1098,19 @@ fn non_empty<T>(value: T, is_empty: impl Fn(&T) -> bool) -> Option<T> {
     Some(value).filter(|value| !is_empty(value))
 }
 
-/// Undo overrides of the labels that identify a pod as part of its Job and assertion.
+/// Undo overrides of the labels that identify a pod as part of its Job and of the
+/// resource it probes for, whose name is the value of `label`.
 ///
 /// Kubernetes sets its own labels on the pods of a Job to tell them apart. The
 /// API server rejects a Job whose template has different values for them, which
 /// for a CronJob would only show up as an event.
-fn protect_reserved_labels(pod_template: &mut PodTemplateSpec, name: &str) {
+pub fn protect_reserved_labels(pod_template: &mut PodTemplateSpec, label: &str, name: &str) {
     let metadata = pod_template
         .metadata
         .get_or_insert_with(ObjectMeta::default);
     let labels = metadata.labels.get_or_insert_with(BTreeMap::new);
     labels.retain(|key, _| !is_job_label(key));
-    labels.insert(ASSERTION_LABEL.to_string(), name.to_string());
+    labels.insert(label.to_string(), name.to_string());
 }
 
 /// Apply user-provided template overrides to the pod template.
@@ -1179,7 +1209,7 @@ fn template_field<T: serde::de::DeserializeOwned>(
 // ---------------------------------------------------------------------------
 
 /// Whether a Job has the given condition type set to `True`.
-fn job_has_condition(job: &Job, condition_type: &str) -> bool {
+pub fn job_has_condition(job: &Job, condition_type: &str) -> bool {
     job.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
@@ -1218,7 +1248,7 @@ fn is_for_current_spec(job: &Job, na: &NetworkAssertion) -> bool {
 }
 
 /// The newest pod in the given phase.
-fn latest_pod_in_phase<'a>(pods: &'a [Pod], phase: &str) -> Option<&'a Pod> {
+pub fn latest_pod_in_phase<'a>(pods: &'a [Pod], phase: &str) -> Option<&'a Pod> {
     pods.iter()
         .filter(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some(phase))
         .max_by_key(|p| p.metadata.creation_timestamp.clone())
@@ -1244,7 +1274,7 @@ fn job_pod_selector(job: &Job) -> String {
 ///
 /// Points at the pod's logs rather than quoting them, because probe output can
 /// contain request data that is redacted from normal results.
-fn describe_probe_failure(job: &Job, pods: &[Pod]) -> String {
+pub fn describe_probe_failure(job: &Job, pods: &[Pod]) -> String {
     // Kubernetes deletes a pod that is still active at the deadline.
     if failed_condition(job).is_some_and(|c| c.reason.as_deref() == Some("DeadlineExceeded")) {
         return format!(
@@ -1459,7 +1489,7 @@ async fn process_finished_jobs(
     })
 }
 
-async fn read_probe_output(pods: &Api<Pod>, pod: &Pod) -> Result<String, ReconcileError> {
+pub async fn read_probe_output(pods: &Api<Pod>, pod: &Pod) -> Result<String, ReconcileError> {
     let name = pod.name_any();
     tracing::info!(pod = %name, "processing completed probe pod");
     let log = pods.logs(&name, &LogParams::default()).await?;
@@ -1566,7 +1596,7 @@ fn results_of_rules(
     Ok(results)
 }
 
-fn array_mut<'a>(value: &'a mut serde_json::Value, key: &str) -> &'a mut [serde_json::Value] {
+pub fn array_mut<'a>(value: &'a mut serde_json::Value, key: &str) -> &'a mut [serde_json::Value] {
     value
         .get_mut(key)
         .and_then(|value| value.as_array_mut())
@@ -1968,7 +1998,7 @@ fn convert_results_for_policy_report(probe_results: &serde_json::Value) -> Vec<s
 }
 
 /// Convert an ISO 8601 timestamp string to Kubernetes meta/v1.Timestamp format.
-fn convert_iso_timestamp(iso: &str) -> serde_json::Value {
+pub fn convert_iso_timestamp(iso: &str) -> serde_json::Value {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
         serde_json::json!({
             "nanos": 0,

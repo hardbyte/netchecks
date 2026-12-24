@@ -1,12 +1,15 @@
-//! netchecks-operator — Kubernetes controller for NetworkAssertion CRDs.
+//! netchecks-operator — Kubernetes controller for netchecks CRDs.
 //!
 //! Watches `NetworkAssertion` custom resources and reconciles them into
-//! probe Jobs (or CronJobs), then collects results into PolicyReports.
+//! probe Jobs (or CronJobs), then collects results into PolicyReports. Does the
+//! same for `NetworkMatrix` resources and ClusterPolicyReports.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
+use kube::api::ListParams;
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{watcher, Controller};
 use kube::{Api, Client, ResourceExt};
@@ -14,6 +17,8 @@ use tracing::info;
 
 use netchecks_operator::context::{OperatorConfig, OperatorContext};
 use netchecks_operator::crd::NetworkAssertion;
+use netchecks_operator::matrix::NetworkMatrix;
+use netchecks_operator::matrix_reconciler::{self, MATRIX_LABEL};
 use netchecks_operator::observability::{serve_health, OperatorObservability};
 use netchecks_operator::reconciler::{error_policy, reconcile};
 use netchecks_operator::watch_backoff::WatchBackoff;
@@ -23,8 +28,52 @@ use netchecks_operator::watch_backoff::WatchBackoff;
 /// Only decides what to reconcile. Whether the Job really belongs to the assertion
 /// is checked before its results are used.
 fn assertion_of_job(job: Job) -> Option<ObjectRef<NetworkAssertion>> {
+    if job.labels().contains_key(MATRIX_LABEL) {
+        return None;
+    }
     let name = job.labels().get("app.kubernetes.io/instance")?;
     Some(ObjectRef::new(name).within(&job.namespace()?))
+}
+
+fn matrix_of_job(job: Job) -> Option<ObjectRef<NetworkMatrix>> {
+    Some(ObjectRef::new(job.labels().get(MATRIX_LABEL)?))
+}
+
+/// Run the controller for NetworkMatrix resources, once their API is there.
+///
+/// Its CRD can be missing if the CRDs aren't managed by the Helm chart. That must not
+/// affect NetworkAssertions, or fill the log with failed watches.
+async fn run_matrix_controller(ctx: Arc<OperatorContext>) {
+    let client = ctx.kube_client.clone();
+    let matrices: Api<NetworkMatrix> = Api::all(client.clone());
+    let mut is_reported = false;
+    while let Err(error) = matrices.list(&ListParams::default().limit(1)).await {
+        if !is_reported {
+            tracing::warn!(%error, "NetworkMatrix API not available, will keep looking for it");
+            is_reported = true;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    Controller::new(matrices, watcher::Config::default())
+        .watches(
+            Api::<Job>::all(client),
+            watcher::Config::default().labels(MATRIX_LABEL),
+            matrix_of_job,
+        )
+        .trigger_backoff(WatchBackoff::default())
+        .shutdown_on_signal()
+        .run(
+            matrix_reconciler::reconcile,
+            matrix_reconciler::error_policy,
+            ctx,
+        )
+        .for_each(|result| async move {
+            if let Err(error) = result {
+                tracing::error!(%error, "NetworkMatrix reconcile failed");
+            }
+        })
+        .await;
 }
 
 #[tokio::main]
@@ -93,6 +142,8 @@ async fn main() -> anyhow::Result<()> {
     info!("starting controller");
     observability.mark_ready();
 
+    let matrix_controller = tokio::spawn(run_matrix_controller(ctx.clone()));
+
     Controller::new(network_assertions, watcher::Config::default())
         // Re-reconcile when probe Jobs change (e.g. when one completes). This isn't
         // `owns` because the Jobs of a scheduled assertion belong to its CronJob.
@@ -118,6 +169,9 @@ async fn main() -> anyhow::Result<()> {
             }
         })
         .await;
+
+    // Let a reconcile that has started finish, but don't wait for a missing CRD.
+    let _ = tokio::time::timeout(Duration::from_secs(10), matrix_controller).await;
 
     observability.mark_not_ready();
     if let Err(error) = observability.shutdown() {

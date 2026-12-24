@@ -47,6 +47,7 @@
 
 ### Operator
 
+- **`NetworkMatrix`** (`netchecks.io/v1alpha1`) shows which workloads can reach which destinations. List workloads and destinations, and the operator checks every combination and writes the results to a `ClusterPolicyReport` ([#368](https://github.com/hardbyte/netchecks/issues/368)). See [Network matrix](https://netchecks.io/docs/network-matrix).
 - **`spec.workloadRef`** runs a probe with the labels, annotations, service account, scheduling, runtime class and DNS settings of a live Deployment, StatefulSet or DaemonSet, instead of a copy in `spec.template` that has to be kept up to date. See [Configuring probe pods](https://netchecks.io/docs/probe-pods).
 - **`control` on `expected: fail` rules** ties the result to a rule of another `NetworkAssertion` that reaches the same destination. A blocked result is reported as `error` instead of `pass` unless the control shows that the destination is up. Controls in another namespace have to allow it with the `netchecks.io/allow-control-from` annotation.
 - **A crashed probe no longer leaves an old `pass` in place.** The operator only looked at probe pods that succeeded, so when a later run crashed, the PolicyReport and status kept the previous result. Once the probe Job has used up its retries, every rule is now reported as `error` with the exit code and the pod to check for logs. If you alert on failed PolicyReport results, alert on `error` as well.
@@ -80,6 +81,7 @@
 - New values `probeConfig.startDelaySeconds` (5), `probeConfig.recheckDelaySeconds` (10) and `probeConfig.activeDeadlineSeconds` (900).
 - New value `operator.rbac.deletePods` (off by default) for clusters with the `OwnerReferencesPermissionEnforcement` admission plugin, such as OpenShift. Turn it on if you use `spec.workloadRef` with workloads that have a PodDisruptionBudget.
 - `probeConfig.resources` has small default requests. A HorizontalPodAutoscaler stops working if a pod that it selects has none.
+- The CRD of `NetworkMatrix`, and permissions for it and for `ClusterPolicyReport`. If you install the CRDs yourself, add `networkmatrices.netchecks.io`. The operator works without it.
 - The operator's ClusterRole can `get` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.
 - Chart version bumped to **0.6.0**.
 
