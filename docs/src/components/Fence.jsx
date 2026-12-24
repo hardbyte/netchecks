@@ -3,7 +3,7 @@ import React from "react";
 import { Fragment } from 'react'
 import { Highlight } from 'prism-react-renderer'
 
-// Colours come from prism.css. Without a theme the library applies its own inline styles.
+// Colors come from prism.css. Without a theme the library applies its own inline styles.
 const plainTheme = { plain: {}, styles: [] }
 
 export function Fence({ children, language }) {
