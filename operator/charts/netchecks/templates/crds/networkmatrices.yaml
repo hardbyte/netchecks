@@ -32,6 +32,9 @@ spec:
         - jsonPath: '.status.conditions[?(@.type=="Ready")].status'
           name: Ready
           type: string
+        - jsonPath: '.status.conditions[?(@.type=="Verified")].status'
+          name: Verified
+          type: string
         - jsonPath: '.status.conditions[?(@.type=="UndeclaredAccess")].status'
           name: Undeclared
           type: string
@@ -62,6 +65,11 @@ spec:
               x-kubernetes-validations:
                 - rule: size(self.sources) * size(self.destinations) <= 1000
                   message: a matrix can have at most 1000 combinations of sources and destinations
+                - rule: >-
+                    self.destinations.all(d,
+                    (!has(d.allowFrom) || d.allowFrom.all(n, self.sources.exists(s, s.name == n))) &&
+                    (!has(d.denyFrom) || d.denyFrom.all(n, self.sources.exists(s, s.name == n))))
+                  message: allowFrom and denyFrom can only list names from sources
               properties:
                 schedule:
                   description: >-
@@ -128,6 +136,19 @@ spec:
                     x-kubernetes-validations:
                       - rule: has(self.tcp) != has(self.http)
                         message: exactly one of tcp and http must be set
+                      - rule: >-
+                          !has(self.denyFrom) || !has(self.allowFrom) ||
+                          !self.denyFrom.exists(n, n in self.allowFrom)
+                        message: a source can't be in both allowFrom and denyFrom
+                      - rule: >-
+                          (has(self.allowFrom) && size(self.allowFrom) > 0) || has(self.withoutControl) ||
+                          !(self.unlistedSources == 'Deny' || (has(self.denyFrom) && size(self.denyFrom) > 0))
+                        message: >-
+                          to deny access, list a source in allowFrom that can show that the destination
+                          is up, or explain in withoutControl why there is none
+                      - rule: >-
+                          !has(self.withoutControl) || !has(self.allowFrom) || size(self.allowFrom) == 0
+                        message: withoutControl can't be combined with allowFrom, whose sources are the control
                     properties:
                       name:
                         description: Name for this destination in the matrix and its results.
@@ -169,6 +190,37 @@ spec:
                         minimum: 1
                         maximum: 60
                         default: 5
+                      allowFrom:
+                        description: Names of the sources that must reach the destination.
+                        type: array
+                        maxItems: 50
+                        x-kubernetes-list-type: set
+                        items:
+                          type: string
+                          maxLength: 40
+                      denyFrom:
+                        description: Names of sources that must not reach the destination.
+                        type: array
+                        maxItems: 50
+                        x-kubernetes-list-type: set
+                        items:
+                          type: string
+                          maxLength: 40
+                      unlistedSources:
+                        description: >-
+                          What applies to sources that are in neither list. Report shows whether they
+                          reach the destination without judging it. With Deny, they must not reach it.
+                        type: string
+                        enum: [Report, Deny]
+                        default: Report
+                      withoutControl:
+                        description: >-
+                          Why no source can show that the destination is up, such as that nothing may
+                          reach it. Required to deny access if allowFrom is empty. A blocked source
+                          then passes, but is counted as unproven.
+                        type: string
+                        minLength: 1
+                        maxLength: 500
             status:
               type: object
               properties:
@@ -238,5 +290,10 @@ spec:
                     error:
                       type: integer
                     skip:
+                      type: integer
+                    unproven:
+                      description: >-
+                        How many of the checks in pass found a blocked connection that could have
+                        another cause than a network policy.
                       type: integer
 {{- end }}

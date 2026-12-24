@@ -1,10 +1,11 @@
 ---
 title: Network matrix
-description: Find out which workloads can reach which destinations.
+description: Check which workloads can reach which destinations, and which must not.
 ---
 
 A `NetworkMatrix` lists workloads and destinations. Netchecks tries to reach every destination as every workload,
-and reports which ones it reached.
+and reports which ones it reached. You then declare which access is right, one destination at a time, until everything
+else has to be blocked.
 
 {% unreleased %}
 There is no `NetworkMatrix` resource.
@@ -57,6 +58,74 @@ Each result has the destination as its `policy` and the source as its `rule`:
 A survey never reports `fail`. A `skip` isn't proof that a network policy blocks the source: the destination could also
 be down.
 
+Use names that mean the same in every namespace, such as `db.orders.svc`. Each workload would look for `db` in its own
+namespace.
+
+## Declare access
+
+Decide for each `warn` whether the source should have access, and add it to one of the lists of the destination:
+
+```yaml
+    - name: payments-api
+      http: {url: "http://payments.payments.svc/healthz"}
+      allowFrom: [storefront]
+      denyFrom: [reports]
+```
+
+- Sources in `allowFrom` must reach the destination.
+- Sources in `denyFrom` must not.
+- Other sources are reported as before, and don't affect whether the matrix passes.
+
+## Close a destination
+
+When a destination has no more `warn` results, or only ones that shouldn't be there, turn on `Deny` for it:
+
+```yaml
+    - name: orders-db
+      tcp: {host: db.orders.svc, port: 5432}
+      allowFrom: [storefront]
+      unlistedSources: Deny
+```
+
+Every source that isn't in `allowFrom` must now be blocked. That includes sources you add to the matrix later. It only
+applies to workloads in `sources`: the matrix knows nothing about others.
+
+## How results are judged
+
+| Declared | Observed | Result |
+| --- | --- | --- |
+| Allowed | Reached | `pass` |
+| Allowed | Not reached, or inconclusive | `fail` |
+| Denied | Reached | `fail` |
+| Denied | Blocked, and another source reached the destination | `pass` |
+| Denied | Blocked, and no other source reached the destination | `error` |
+| Denied | Blocked, with `withoutControl` | `pass`, counted as unproven |
+| Denied | Inconclusive | `error` |
+| Nothing | Reached | `warn` |
+| Nothing | Not reached, or inconclusive | `skip` |
+
+### Proof that a blocked destination is up
+
+A destination that is down looks the same as one that is blocked. A denied source therefore only passes if another
+source reached the destination in the same round. `properties.provenBy` names that source. If one of several allowed
+sources is broken, the others still count as proof.
+
+The two sources must mean the same destination. If the host is a name, they need the same DNS settings, and a name with
+fewer than three parts, such as `example.com`, only counts between sources in the same namespace. Write it with a dot at
+the end (`example.com.`), or use an IP address.
+
+If nothing may reach a destination, no source can prove that it is up. Say so in `withoutControl`:
+
+```yaml
+    - name: cloud-metadata
+      tcp: {host: 169.254.169.254, port: 80}
+      unlistedSources: Deny
+      withoutControl: No workload in this cluster may reach it.
+```
+
+Denied sources then pass, and `status.summary.unproven` counts them. It also counts a pass if the source reached nothing
+at all in the round and never looked up a name, because its pod might not have had a working network.
+
 ## Spec
 
 | Field | Description | Default |
@@ -70,6 +139,10 @@ be down.
 | `destinations[].tcp` | The `host` and `port` to open a connection to | `tcp` or `http` is required |
 | `destinations[].http` | The `url` to send a GET request to. Any response counts as reached, including errors | `tcp` or `http` is required |
 | `destinations[].timeoutSeconds` | How long to wait for the destination, from 1 to 60 | `5` |
+| `destinations[].allowFrom` | Names of the sources that must reach the destination | None |
+| `destinations[].denyFrom` | Names of sources that must not reach it | None |
+| `destinations[].unlistedSources` | What applies to the other sources: `Report` or `Deny` | `Report` |
+| `destinations[].withoutControl` | Why nothing can show that the destination is up. Required to deny access without a source in `allowFrom` | None |
 
 A matrix can have up to 50 sources and 50 destinations, and at most 1,000 combinations of them.
 
@@ -105,9 +178,13 @@ the next round, so a matrix without a schedule keeps the `error` until you chang
 | Condition | Status |
 | --- | --- |
 | `Ready` | `True` if the last round has results for every source. `False` if some have none, the schedule is invalid or the report can't be written. `Unknown` before the first round of a new or changed matrix has finished |
+| `Verified` | `True` if every declared check passed. `False` if one failed. `Unknown` if none failed but some are an `error`, or if nothing is declared |
 | `UndeclaredAccess` | `True` if a source reached a destination and nothing declares whether it should. `Unknown` if none did, but some sources have no results |
 
 `status.summary` has the number of results of each kind in the last round.
+
+Once a matrix is closed, alert if `Verified` isn't `True`. Until then, watch `UndeclaredAccess` for access that you
+didn't know about.
 
 ## Who can create a NetworkMatrix
 
