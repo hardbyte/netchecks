@@ -7,8 +7,8 @@ description: How to release a new version of Netchecks
 
 Netchecks is released via GitHub Actions. To make a release
 
-- Update `version` in `pyproject.toml` (CLI) and `operator/Cargo.toml` (operator), and `version` and `appVersion` in
-  `operator/charts/netchecks/Chart.yaml`. The CLI, operator and `appVersion` must match. `scripts/check_versions.py` checks this.
+- Update `version` in `pyproject.toml` (CLI) and `operator/Cargo.toml` (operator), along with
+  `uv.lock` and `operator/Cargo.lock`, and `version` and `appVersion` in `operator/charts/netchecks/Chart.yaml`. The CLI, operator and `appVersion` must match. `scripts/check_versions.py` checks this.
 - Regenerate `operator/manifests/deploy.yaml` with `operator/create-static-manifests.sh`, and move the unreleased entries
   in `CHANGELOG.md` under the new version.
 - Make a PR against the `main` branch, merge it, and wait for CI on `main` to pass.

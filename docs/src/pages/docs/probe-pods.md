@@ -17,7 +17,7 @@ access into `spec.template`.
 | `metadata.annotations` | Match settings that other controllers read from annotations |
 | `spec.serviceAccountName` | Run with your workload's identity |
 | `spec.nodeSelector` | Run on the same nodes |
-| `spec.runtimeClassName` | Run under the same container runtime, such as gVisor or Kata Containers |
+| `spec.runtimeClassName` (unreleased) | Run under the same container runtime, such as gVisor or Kata Containers |
 
 Other fields in the template are ignored.
 

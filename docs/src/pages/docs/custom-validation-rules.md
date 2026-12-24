@@ -109,7 +109,7 @@ The following keys are available in the `data` object for HTTP checks:
 - `status-code` - the HTTP status code
 - `body` - the HTTP response body
 - `headers` - the HTTP response headers
-- `outcome` - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
+- `outcome` (unreleased) - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
 
 
 {% callout title="Redaction" type="warning" %}

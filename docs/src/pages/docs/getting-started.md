@@ -18,6 +18,9 @@ helm upgrade --install netchecks netchecks/netchecks \
   -n netchecks --create-namespace
 ```
 
+If the cluster already has `PolicyReport` resources from another tool such as Kyverno, read
+[this note](/docs/installation#clusters-that-already-use-policy-report) first.
+
 Wait for the operator to be ready:
 
 ```shell
@@ -77,8 +80,10 @@ kubectl get policyreport first-assertion -n default \
 Add a network policy that blocks egress to the internet, and the rule passes on the next run.
 
 {% callout title="Test the pod you care about" %}
-Network policies select pods by label. To test the policy on a real workload, give the probe pod the same
-labels and service account. See [Configuring probe pods](/docs/probe-pods).
+Network policies select pods by label. To test the policy on a real workload, give the probe pod
+the labels your policies select on and the same service account. Don't copy `app.kubernetes.io/name`,
+`app.kubernetes.io/instance` or `app.kubernetes.io/component`: the operator uses them to find its probes, and no
+report is written if they change. See [Configuring probe pods](/docs/probe-pods).
 {% /callout %}
 
 ## Clean up

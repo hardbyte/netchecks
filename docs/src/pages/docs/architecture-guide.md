@@ -11,16 +11,12 @@ The netchecks operator:
 - Parses assertion results from completed probe Pod logs.
 - Creates and updates `PolicyReport` resources for each NetworkAssertion in response to the assertion results.
 - Writes status conditions back to `NetworkAssertion` resources to reflect reconciliation state.
-- Reports every rule as `error` when a probe `Job` fails without producing results, so an earlier `pass` does not stay in place. This happens after the `Job` has used up its retries, which takes a few minutes. Until then the last results are kept.
+- (Unreleased) Reports every rule as `error` when a probe `Job` fails without producing results, so an earlier `pass` does not stay in place. This happens after the `Job` has used up its retries, which takes a few minutes. Until then the last results are kept.
 - Exposes health endpoints (`/livez`, `/readyz`) for liveness and readiness probes.
 - Uses structured JSON logging via the `tracing` crate, with optional OTLP metrics export.
 
 Each probe pod uses the `netchecks` docker image to run the tests that make up a particular network assertion.
 
-
-{% unreleased %}
-Reporting `error` for a probe that crashed. The current release keeps the previous result.
-{% /unreleased %}
 
 {% architecture-diagram /%}
 

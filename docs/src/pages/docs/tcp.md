@@ -106,7 +106,7 @@ You can write custom CEL validation rules to inspect the probe result data:
 The `data` object contains:
 - `connected` (bool) — whether the TCP connection was established
 - `error` (string or null) — error message if the connection failed
-- `outcome` (string) — `reached`, `blocked` or `inconclusive`
+- `outcome` (string, unreleased) — `reached`, `blocked` or `inconclusive`
 - `startTimestamp` — ISO 8601 timestamp when the check began
 - `endTimestamp` — ISO 8601 timestamp when the check completed
 

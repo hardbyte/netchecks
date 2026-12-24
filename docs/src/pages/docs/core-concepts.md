@@ -31,7 +31,7 @@ Replace it with your own [validation rule](/docs/custom-validation-rules) when y
 ## Probe pods
 
 Rules run in a pod of their own, in the namespace of the assertion. The result describes what that pod can
-do. To learn about a workload, [give the probe the same labels and service account](/docs/probe-pods).
+do. To learn about a workload, [give the probe the labels your policies select on and the same service account](/docs/probe-pods).
 
 ## PolicyReport
 

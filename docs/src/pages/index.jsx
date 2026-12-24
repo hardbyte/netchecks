@@ -39,8 +39,7 @@ spec:
       port: 443
       expected: fail`
 
-const report = `$ kubectl get policyreport -n payments
-NAME              PASS   FAIL   WARN   ERROR   SKIP   AGE
+const report = `NAME              PASS   FAIL   WARN   ERROR   SKIP   AGE
 payments-egress   2      1                            10m`
 
 const result = `results:
@@ -48,7 +47,7 @@ const result = `results:
     category: tcp
     result: fail
     properties:
-      data: '{"connected": true, "error": null, ...}'`
+      data: '{"connected":true,"endTimestamp":"...","error":null,...}'`
 
 const install = `helm repo add netchecks https://hardbyte.github.io/netchecks
 helm upgrade --install netchecks netchecks/netchecks \\
@@ -80,7 +79,8 @@ const checks = [
   },
   {
     type: 'http',
-    question: 'Does the request get through, and is the response what you expect?',
+    question:
+      'Does the request get through, and is the response what you expect?',
     href: '/docs/http',
   },
   {
@@ -103,7 +103,7 @@ const checks = [
 const limits = [
   {
     title: 'The probe is a separate pod',
-    body: 'Give it the labels and service account of the workload it stands in for, so the same policies apply to it.',
+    body: 'Give it the labels your policies select on and the service account of the workload it stands in for, so the same policies apply to it.',
   },
   {
     title: 'A service that is down also can’t be reached',
@@ -156,18 +156,23 @@ export default function IndexPage() {
         <title>{title}</title>
         <meta key="description" name="description" content={description} />
         <meta key="og:title" property="og:title" content={title} />
-        <meta key="og:description" property="og:description" content={description} />
+        <meta
+          key="og:description"
+          property="og:description"
+          content={description}
+        />
       </Head>
       <SiteHeader />
       <main>
         <div className="mx-auto max-w-8xl px-4 pb-16 pt-14 sm:px-6 sm:pb-20 sm:pt-20 lg:px-8 xl:px-12">
-          <h1 className="max-w-4xl text-balance font-display text-4xl tracking-tight text-slate-900 sm:text-6xl sm:leading-[1.08] dark:text-white">
+          <h1 className="max-w-4xl text-balance font-display text-4xl tracking-tight text-slate-900 dark:text-white sm:text-6xl sm:leading-[1.08]">
             Test what your network policies actually block
           </h1>
           <p className="mt-6 max-w-2xl text-lg leading-8 text-slate-700 dark:text-slate-300">
             Netchecks is an open source Kubernetes operator. You declare which
             connections should work and which shouldn&apos;t. It tries them on a
-            schedule, from inside the cluster, and reports any that don&apos;t match.
+            schedule, from inside the cluster, and reports any that don&apos;t
+            match.
           </p>
           <div className="mt-8 flex flex-wrap items-center gap-x-7 gap-y-4">
             <Link
@@ -190,9 +195,10 @@ export default function IndexPage() {
                 Declare the paths
               </h2>
               <p className={`mt-4 max-w-xl ${body}`}>
-                A <code className="font-mono text-sm">NetworkAssertion</code> lists
-                the connections to try, the schedule, and the labels the probe pod
-                should carry. Keep it in Git next to the policy it tests.
+                A <code className="font-mono text-sm">NetworkAssertion</code>{' '}
+                lists the connections to try, the schedule, and the labels the
+                probe pod should carry. Keep it in Git next to the policy it
+                tests.
               </p>
               <div className="mt-6">
                 <Fence language="yaml">{assertion}</Fence>
@@ -202,14 +208,22 @@ export default function IndexPage() {
               <h2 className={heading}>Read the result</h2>
               <p className={`mt-4 max-w-xl ${body}`}>
                 Each run updates a{' '}
-                <code className="font-mono text-sm">PolicyReport</code> in the same
-                namespace, the report format Kyverno also uses.
+                <code className="font-mono text-sm">PolicyReport</code> in the
+                same namespace, the report format Kyverno also uses.
               </p>
               <div className="mt-6">
-                <Fence language="text">{report}</Fence>
+                <Fence language="shell">
+                  kubectl get policyreport -n payments
+                </Fence>
+                <div className="mt-2">
+                  <Fence language="text" copyable={false}>
+                    {report}
+                  </Fence>
+                </div>
               </div>
               <p className={`mt-6 max-w-xl ${body}`}>
-                Each rule keeps what the probe saw, so you can tell why it failed.
+                Each rule keeps what the probe saw, so you can tell why it
+                failed.
               </p>
               <div className="mt-4">
                 <Fence language="yaml">{result}</Fence>
@@ -218,9 +232,9 @@ export default function IndexPage() {
                 Then send it somewhere
               </h3>
               <p className={`mt-3 max-w-xl ${body}`}>
-                Policy Reporter turns reports into Prometheus metrics and
-                notifications for Slack, Teams or email. The operator can also
-                export its own metrics over OpenTelemetry.
+                Turn on Policy Reporter, an optional part of the Helm chart, to
+                get results as Prometheus metrics you can alert on. The operator
+                can also export its own metrics over OpenTelemetry.
               </p>
               <p className="mt-4">
                 <Link href="/docs/alerting" className={link}>
@@ -239,8 +253,8 @@ export default function IndexPage() {
             <PointList items={failures} />
           </div>
           <p className={`mt-10 max-w-2xl ${body}`}>
-            Netchecks doesn&apos;t read your policies. It opens connections, so the
-            same assertion works for NetworkPolicy, Cilium or a firewall
+            Netchecks doesn&apos;t read your policies. It opens connections, so
+            the same assertion works for NetworkPolicy, Cilium or a firewall
             outside the cluster.
           </p>
         </Section>
@@ -258,7 +272,10 @@ export default function IndexPage() {
                 key={check.type}
                 className="grid gap-x-8 gap-y-1 py-4 md:grid-cols-[17rem_1fr] md:items-baseline"
               >
-                <Link href={check.href} className={`w-fit font-mono text-sm ${link}`}>
+                <Link
+                  href={check.href}
+                  className={`w-fit font-mono text-sm ${link}`}
+                >
                   {check.type}
                 </Link>
                 <span className={body}>{check.question}</span>
@@ -318,10 +335,10 @@ export default function IndexPage() {
               Reporting for audits
             </h2>
             <p className={`mt-4 ${body}`}>
-              The operator and command line tool are free and open source under the
-              Apache 2.0 license. Compliance Pro is a paid add-on that maps your
-              assertions to controls in the CIS Kubernetes Benchmark, PCI DSS v4 and
-              SOC 2, and exports a report.
+              The operator and command line tool are free and open source under
+              the Apache 2.0 license. Compliance Pro is a paid add-on that maps
+              your assertions to controls in the CIS Kubernetes Benchmark, PCI
+              DSS v4 and SOC 2, and exports a report.
             </p>
             <p className="mt-4">
               <Link href="/docs/compliance" className={link}>

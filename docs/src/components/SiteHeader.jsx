@@ -32,12 +32,8 @@ export function SiteHeader({ navigation }) {
           </div>
         )}
         <Link href="/" aria-label="Netchecks home" className="flex-none">
-          <Logomark
-            className="h-7 w-7 sm:hidden"
-          />
-          <Logo
-            className="hidden h-8 w-auto fill-slate-900 dark:fill-white sm:block"
-          />
+          <Logomark className="h-7 w-7 sm:hidden" />
+          <Logo className="hidden h-8 w-auto fill-slate-900 dark:fill-white sm:block" />
         </Link>
         <nav aria-label="Site" className="ml-auto flex gap-5 text-sm sm:gap-7">
           {links.map((link) => {
@@ -51,7 +47,7 @@ export function SiteHeader({ navigation }) {
                   'font-medium hover:text-blue-700 dark:hover:text-blue-300',
                   current
                     ? 'text-blue-700 dark:text-blue-300'
-                    : 'text-slate-700 dark:text-slate-300'
+                    : 'text-slate-700 dark:text-slate-300',
                 )}
               >
                 {link.title}
@@ -61,7 +57,11 @@ export function SiteHeader({ navigation }) {
         </nav>
         <Search />
         <ThemeSelector className="relative z-10" />
-        <Link href="https://github.com/hardbyte/netchecks" aria-label="Netchecks on GitHub">
+        <Link
+          href="https://github.com/hardbyte/netchecks"
+          aria-label="Netchecks on GitHub"
+          className="hidden sm:block"
+        >
           <GitHubIcon className="h-6 w-6 fill-slate-600 hover:fill-slate-900 dark:fill-slate-400 dark:hover:fill-white" />
         </Link>
       </div>
