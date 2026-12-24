@@ -43,11 +43,45 @@ spec:
         openAPIV3Schema:
           type: object
           description: NetworkAssertion is the Schema for the networkassertions API
+          required:
+            - spec
           properties:
             spec:
               type: object
               x-kubernetes-preserve-unknown-fields: true
+              required:
+                - rules
               properties:
+                rules:
+                  description: The checks to run. Each type of check has further fields of its own.
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                    required:
+                      - name
+                      - type
+                    properties:
+                      name:
+                        description: Name of the rule, used in the PolicyReport.
+                        type: string
+                        minLength: 1
+                      type:
+                        description: The type of check, or a template that evaluates to one.
+                        type: string
+                        anyOf:
+                          - enum: [dns, http, tcp, internal, postgres, postgres-grants]
+                          - pattern: '\{\{.*\}\}'
+                      expected:
+                        description: >-
+                          Whether the check should pass or fail, or a template that evaluates to
+                          one of these. Defaults to pass.
+                        type: string
+                        nullable: true
+                        anyOf:
+                          - enum: [pass, fail]
+                          - pattern: '\{\{.*\}\}'
                 workloadRef:
                   type: object
                   description: >-

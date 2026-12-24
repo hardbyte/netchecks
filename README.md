@@ -140,10 +140,10 @@ Custom validation can be added to checks by providing a `validation-rule` option
 For example to override the default validation for the `dns` check to check that the A record resolves to a particular IP:
 
 ```shell
-netcheck dns --host github.com --validation-rule "data['A'].contains('20.248.137.48')"
+netcheck dns --host github.com --validation-rule "'20.248.137.48' in data['A']"
 ```
 
-The validation rule is a CEL expression that is evaluated with the `data` returned by the check and `spec` objects in scope. For an introduction to CEL see https://github.com/google/cel-spec/blob/master/doc/intro.md
+The validation rule is a CEL expression that is evaluated with the `data` returned by the check and `spec` objects in scope. It must evaluate to `true` or `false`; anything else is reported as an **error**. For an introduction to CEL see https://github.com/google/cel-spec/blob/master/doc/intro.md
 
 
 
@@ -246,6 +246,22 @@ $ netcheck run --config tests/testdata/dns-config.json
 ```
 
 The output should be valid JSON containing results for each assertion.
+
+`netcheck run` exits with code 0 once all checks have run, whatever their results. To fail a CI job, add `--exit-code`:
+
+```shell
+$ netcheck run --config tests/testdata/dns-config.json --exit-code
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | All checks ran. With `--exit-code`, every rule also has the status `pass` |
+| 1 | The configuration is invalid, or `netcheck` crashed |
+| 2 | The command line arguments are invalid |
+| 3 | With `--exit-code`, the status of at least one rule is `fail` or `error`, or there were no rules to run |
+
+Each rule needs a `type`, one of `dns`, `http`, `tcp`, `internal`, `postgres` or `postgres-grants`. `expected` can be `pass`
+(the default) or `fail`. The configuration is checked before any rule runs.
 
 Multiple assertions with multiple rules can be specified in the config file,
 configuration can be provided to each rule such as headers and custom validation:

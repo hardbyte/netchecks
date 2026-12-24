@@ -25,6 +25,8 @@ annotations:
   artifacthub.io/changes: |
     - kind: security
       description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
+    - kind: changed
+      description: "The NetworkAssertion CRD validates spec.rules: at least one rule is required, each with a name and a supported type, and expected must be pass, fail or a template."
     - kind: added
       description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get on those kinds."
     - kind: added

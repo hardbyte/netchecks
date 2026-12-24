@@ -65,6 +65,7 @@ kind: NetworkAssertion
 metadata:
   name: dns-returns-specific-ip
 spec:
+  rules:
     - name: github-expected-ip
       type: dns
       server: 1.1.1.1
@@ -72,7 +73,7 @@ spec:
       expected: pass
       validate:
         message: DNS requests to cloudflare's 1.1.1.1 should contain a specific IP address for github.com
-        pattern: "data['A'].contains('20.248.137.48')"
+        pattern: "'20.248.137.48' in data['A']"
 ```
 
 ## Writing Custom Rules
@@ -139,6 +140,47 @@ data.
 {% /callout %}
 
 
+## Rules without a true or false answer
+
+{% unreleased %}
+The current release judges other results by whether they are empty, and `expected: fail` passes when a pattern can't be
+evaluated. It doesn't check rules before it runs them.
+{% /unreleased %}
+
+A pattern has to evaluate to `true` or `false`. Any other result, such as the text of `data.body`, is reported as an
+`error`. Compare the value instead: `data.body == 'true'`.
+
+A pattern can also fail to evaluate, for example because it reads a key that isn't in the data:
+
+| Situation | `expected: pass` | `expected: fail` |
+| --- | --- | --- |
+| The destination answered | `fail` | `error` |
+| The destination didn't answer, so `data['status-code']` and similar keys are missing | `fail` | depends on the [outcome](#asserting-that-access-is-blocked) |
+
+The `message` of the result gives the reason. It names keys that are written in the pattern, but never quotes the data.
+
+With `expected: fail`, check that a header or JSON body is there before you read it. This rule asserts that a server
+doesn't identify itself, and `data.headers['X-Powered-By'] == 'PHP'` on its own would be an `error` without the header:
+
+```yaml
+      expected: fail
+      validate:
+        pattern: "'X-Powered-By' in data.headers && data.headers['X-Powered-By'] == 'PHP'"
+```
+
+In the same way, use `data['status-code'] == 200 && parse_json(data.body).debug == true` if only a 200 response has a
+JSON body.
+
+{% callout title="Known limitation" type="warning" %}
+A `dns` or `postgres` rule with `expected: fail` still passes if the check failed for an unrelated reason, such as a
+DNS server failure or a wrong database password. With `expected: pass`, a pattern such as `data.success == false` has the
+same problem. Assert on `data['response-code']` or `data.sqlstate` with `expected: pass` instead.
+{% /callout %}
+
+`expected` must be `pass` or `fail`, and defaults to `pass`. The Kubernetes API server rejects a `NetworkAssertion` with
+another value or an unknown `type`. In both the operator and the CLI, an invalid rule, including a pattern with a syntax
+error, stops the run before any check is made.
+
 ## Asserting that access is blocked
 
 {% unreleased %}
@@ -160,8 +202,18 @@ If the namespace also blocks DNS, use an IP address so that the check tests the 
 A service that is down looks the same as one that is blocked. Add a [control](#proving-that-a-blocked-destination-is-up)
 to tell them apart.
 
-If you add a `validate.pattern`, the rule passes when the pattern is false, whatever the response. An
-inconclusive check is still an `error`. For example, if a gateway blocks requests by answering 403,
+`expected: fail` is the simplest way to assert that access is blocked. A pattern such as `data.connected == false` with
+`expected: pass` is also true when the hostname doesn't resolve. If the check is inconclusive, an `http` or `tcp` rule
+like that is an `error` too, unless the result of the pattern depends on `data.outcome`. Use `== 'blocked'` rather than
+`!= 'reached'`, which is also true for an inconclusive check:
+
+```yaml
+        pattern: "data.outcome == 'blocked'"
+```
+
+If you add a `validate.pattern` to an `expected: fail` rule, it passes when the pattern is false, whatever the response. An
+inconclusive check is still an `error`, and so is a pattern that
+[can't be evaluated](#rules-without-a-true-or-false-answer) on the response. For example, if a gateway blocks requests by answering 403,
 assert that response directly:
 
 ```yaml
