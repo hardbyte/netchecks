@@ -115,7 +115,7 @@ def test_survey_shows_which_workloads_can_reach_what(netchecks, k8s_namespace):
 
     # A source that can't be checked doesn't keep the others from getting results
     matrix = wait_for_ready("survey", "False", "SourcesFailed")
-    assert matrix["status"]["summary"] == {"pass": 0, "fail": 0, "warn": 2, "error": 3, "skip": 4}
+    assert matrix["status"]["summary"] == {"pass": 0, "fail": 0, "warn": 2, "error": 3, "skip": 4, "unproven": 0}
     assert condition(matrix, "UndeclaredAccess") == "True"
     cells = results("survey")
     assert {cell: result["result"] for cell, result in cells.items()} == {
@@ -164,6 +164,60 @@ def test_survey_shows_which_workloads_can_reach_what(netchecks, k8s_namespace):
     kubectl("delete --timeout=60s -f -", [*workloads, *database(k8s_namespace)])
 
 
+def test_declared_access_is_verified(netchecks, k8s_namespace):
+    workloads = [deployment(k8s_namespace, name) for name in ("orders", "storefront", "reports")]
+    db = database(k8s_namespace)
+    kubectl("apply -f -", [*workloads, *db])
+    kubectl(f"rollout status deployment/db -n {k8s_namespace} --timeout=60s")
+    sources = [source(k8s_namespace, name) for name in ("orders", "storefront", "reports")]
+    destination = {
+        "name": "db",
+        "tcp": {"host": f"db.{k8s_namespace}.svc", "port": 5432},
+        "timeoutSeconds": 2,
+        "allowFrom": ["orders"],
+    }
+
+    def judge(status, reason, timeout_seconds, **fields):
+        """Apply a matrix and return its results. A different timeout makes sure that there is a new round."""
+        changed = {**destination, "timeoutSeconds": timeout_seconds, **fields}
+        kubectl("apply -f -", network_matrix("declared", sources, [changed]))
+        matrix = wait_for_ready("declared", "True", "RoundComplete")
+        [verified] = [c for c in matrix["status"]["conditions"] if c["type"] == "Verified"]
+        assert (verified["status"], verified["reason"]) == (status, reason)
+        return {rule: result for (rule, _), result in results("declared").items()}
+
+    def outcomes(cells):
+        return {name: cell["result"] for name, cell in cells.items()}
+
+    # Declare one access at a time, then deny the rest
+    cells = judge("True", "ChecksPassed", 2, denyFrom=["storefront"])
+    assert outcomes(cells) == {"orders": "pass", "storefront": "pass", "reports": "skip"}
+    assert cells["storefront"]["properties"]["provenBy"] == "orders"
+    cells = judge("True", "ChecksPassed", 2, unlistedSources="Deny")
+    assert outcomes(cells) == {"orders": "pass", "storefront": "pass", "reports": "pass"}
+
+    # Without the policy, everything can reach the database
+    policy = db[-1]
+    kubectl("delete --timeout=30s -f -", policy)
+    cells = judge("False", "ChecksFailed", 3, denyFrom=["storefront"])
+    assert outcomes(cells) == {"orders": "pass", "storefront": "fail", "reports": "warn"}
+
+    # If the database is down, a blocked connection says nothing about the policy
+    kubectl("apply -f -", policy)
+    kubectl(f"scale deployment/db -n {k8s_namespace} --replicas=0")
+    kubectl(f"wait pod -n {k8s_namespace} -l app=db --for=delete --timeout=60s")
+    cells = judge("False", "ChecksFailed", 2, unlistedSources="Deny")
+    assert outcomes(cells) == {"orders": "fail", "storefront": "error", "reports": "error"}
+    assert "could be down" in cells["storefront"]["message"]
+    fields = {"allowFrom": [], "unlistedSources": "Deny", "withoutControl": "It is switched off."}
+    cells = judge("True", "ChecksPassed", 2, **fields)
+    assert outcomes(cells) == {"orders": "pass", "storefront": "pass", "reports": "pass"}
+    assert cells["orders"]["properties"]["unproven"] == "It is switched off."
+
+    kubectl("delete networkmatrix/declared --timeout=30s")
+    kubectl("delete --timeout=60s -f -", [*workloads, *db])
+
+
 def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):
     workload = deployment(k8s_namespace, "client")
     kubectl("apply -f -", workload)
@@ -200,10 +254,15 @@ def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):
     [
         ({"name": "both", "tcp": API_SERVER["tcp"], "http": {"url": "http://a"}}, "exactly one of tcp and http"),
         ({"name": "neither"}, "exactly one of tcp and http"),
+        ({**API_SERVER, "allowFrom": ["cleint"]}, "can only list names from sources"),
+        ({**API_SERVER, "allowFrom": ["client"], "denyFrom": ["client"]}, "both allowFrom and denyFrom"),
+        ({**API_SERVER, "denyFrom": ["client"]}, "withoutControl"),
+        ({**API_SERVER, "unlistedSources": "Deny"}, "withoutControl"),
+        ({**API_SERVER, "allowFrom": ["client"], "withoutControl": "Why"}, "can't be combined"),
         ({"name": "file", "http": {"url": "file:///etc/passwd"}}, "should match"),
         ({"name": "template", "tcp": {"host": "{{ a }}", "port": 1}}, "should match"),
     ],
-    ids=lambda value: value["name"] if isinstance(value, dict) else "",
+    ids=lambda value: "" if isinstance(value, dict) else value.replace(" ", "-"),
 )
 def test_invalid_destinations_are_rejected(netchecks, k8s_namespace, destination, message):
     with pytest.raises(AssertionError, match=message):

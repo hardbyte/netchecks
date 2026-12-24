@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
 
+use crate::control::{self, NameResolution};
 use crate::workload::WorkloadRef;
 
 /// Spec of a NetworkMatrix.
@@ -47,6 +48,9 @@ pub struct Source {
 }
 
 /// Something that every source tries to reach. Has either `tcp` or `http`.
+///
+/// The CRD makes sure that a source is listed only once, and that something can prove
+/// that the destination is up if access is denied, unless `without_control` is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Destination {
@@ -60,6 +64,75 @@ pub struct Destination {
 
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u16,
+
+    /// Sources that must reach the destination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_from: Vec<String>,
+
+    /// Sources that must not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_from: Vec<String>,
+
+    /// What applies to the other sources.
+    #[serde(default)]
+    pub unlisted_sources: UnlistedSources,
+
+    /// Why nothing can prove that the destination is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_control: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum UnlistedSources {
+    /// Report access without judging it.
+    #[default]
+    Report,
+    Deny,
+}
+
+/// What is declared about a source and a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Declared {
+    Allowed,
+    Denied,
+    Nothing,
+}
+
+impl Destination {
+    pub fn declared(&self, source: &str) -> Declared {
+        let lists = |sources: &[String]| sources.iter().any(|name| name == source);
+        if lists(&self.deny_from) {
+            Declared::Denied
+        } else if lists(&self.allow_from) {
+            Declared::Allowed
+        } else {
+            match self.unlisted_sources {
+                UnlistedSources::Report => Declared::Nothing,
+                UnlistedSources::Deny => Declared::Denied,
+            }
+        }
+    }
+
+    /// The rule that a probe runs for this destination.
+    fn rule(&self) -> serde_json::Value {
+        // The probe checks a destination again if it is blocked and expected to
+        // be. Only `data.outcome` is used, not whether the rule passes.
+        let mut rule = serde_json::json!({
+            "name": self.name,
+            "timeout": self.timeout_seconds,
+            "expected": "fail",
+        });
+        if let Some(tcp) = &self.tcp {
+            rule["type"] = "tcp".into();
+            rule["host"] = tcp.host.clone().into();
+            rule["port"] = tcp.port.into();
+        } else if let Some(http) = &self.http {
+            rule["type"] = "http".into();
+            rule["url"] = http.url.clone().into();
+        }
+        rule
+    }
 }
 
 fn default_timeout_seconds() -> u16 {
@@ -141,15 +214,30 @@ pub struct Summary {
     pub warn: usize,
     pub error: usize,
     pub skip: usize,
+    /// How many of `pass` are about a blocked connection that could have another cause.
+    #[serde(default)]
+    pub unproven: usize,
 }
 
-/// What a source's probe found out, in the order of the destinations.
+/// What a source's probe found out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SourceResult {
-    Observations(Vec<Observation>),
-    /// Why there are none.
+    Observed(Observations),
+    /// Why there are no observations.
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Observations {
+    /// In the order of the destinations.
+    pub destinations: Vec<Observation>,
+
+    /// How the probe looked up names, to tell whether a name meant the same for
+    /// another source.
+    #[serde(default)]
+    pub name_resolution: NameResolution,
 }
 
 /// The result of trying to reach a destination.
@@ -182,6 +270,8 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CellResult {
+    Pass,
+    Fail,
     Warn,
     Error,
     Skip,
@@ -192,56 +282,180 @@ pub enum CellResult {
 pub struct Cell<'a> {
     pub source: &'a str,
     pub destination: &'a str,
+    pub declared: Declared,
     pub result: CellResult,
     pub message: String,
+    /// Another source that reached the destination, for access that must be blocked.
+    pub proven_by: Option<&'a str>,
+    /// Why a `pass` for access that must be blocked could have another cause.
+    pub unproven: Option<String>,
     pub observation: Option<&'a Observation>,
 }
 
 /// Judge a round. `results` are in the order of the sources.
 pub fn judge<'a>(spec: &'a NetworkMatrixSpec, results: &'a [SourceResult]) -> Vec<Cell<'a>> {
     let mut cells = Vec::new();
-    for (i, destination) in spec.destinations.iter().enumerate() {
-        for (source, result) in spec.sources.iter().zip(results) {
-            let observation = match result {
-                SourceResult::Observations(observations) => observations.get(i),
-                SourceResult::Error(_) => None,
-            };
-            let (from, to) = (&source.name, &destination.name);
-            let (result, message) = match (observation, result) {
-                (None, SourceResult::Error(message)) => (CellResult::Error, message.clone()),
-                (None, _) => (CellResult::Error, "The probe reported no result.".into()),
-                (Some(observation), _) => match observation.outcome {
-                    Outcome::Reached => (
-                        CellResult::Warn,
-                        format!("{from} can reach {to}. Nothing declares whether it should."),
-                    ),
-                    Outcome::Blocked => (CellResult::Skip, format!("{from} can't reach {to}.")),
-                    Outcome::Inconclusive => (
-                        CellResult::Skip,
-                        format!(
-                            "The check doesn't show whether {from} can reach {to}: {}",
-                            observation.error.as_deref().unwrap_or("unknown error")
-                        ),
-                    ),
-                },
-            };
-            cells.push(Cell {
-                source: from,
-                destination: to,
-                result,
-                message,
-                observation,
-            });
+    for destination in 0..spec.destinations.len() {
+        for source in 0..spec.sources.len().min(results.len()) {
+            cells.push(judge_cell(spec, results, source, destination));
         }
     }
     cells
+}
+
+fn judge_cell<'a>(
+    spec: &'a NetworkMatrixSpec,
+    results: &'a [SourceResult],
+    source: usize,
+    destination: usize,
+) -> Cell<'a> {
+    let from = spec.sources[source].name.as_str();
+    let to = &spec.destinations[destination];
+    let mut cell = Cell {
+        source: from,
+        destination: &to.name,
+        declared: to.declared(from),
+        result: CellResult::Error,
+        message: String::new(),
+        proven_by: None,
+        unproven: None,
+        observation: None,
+    };
+    let observations = match &results[source] {
+        SourceResult::Observed(observations) => observations,
+        SourceResult::Error(message) => {
+            cell.message = message.clone();
+            return cell;
+        }
+    };
+    let Some(observation) = observations.destinations.get(destination) else {
+        cell.message = "The probe reported no result.".into();
+        return cell;
+    };
+    cell.observation = Some(observation);
+
+    let to_name = &to.name;
+    let error = observation.error.as_deref().unwrap_or("unknown error");
+    let inconclusive =
+        format!("The check doesn't show whether {from} can reach {to_name}: {error}");
+    (cell.result, cell.message) = match (cell.declared, observation.outcome) {
+        (Declared::Allowed, Outcome::Reached) => (
+            CellResult::Pass,
+            format!("{from} can reach {to_name}, as declared."),
+        ),
+        (Declared::Allowed, Outcome::Blocked) => (
+            CellResult::Fail,
+            format!("{from} can't reach {to_name}, but should: {error}"),
+        ),
+        (Declared::Allowed, Outcome::Inconclusive) => (CellResult::Fail, inconclusive),
+        (Declared::Denied, Outcome::Reached) => (
+            CellResult::Fail,
+            format!("{from} can reach {to_name}, but must not."),
+        ),
+        (Declared::Denied, Outcome::Inconclusive) => (CellResult::Error, inconclusive),
+        (Declared::Denied, Outcome::Blocked) => {
+            let blocked = format!("{from} can't reach {to_name}, as declared.");
+            match (
+                find_proof(spec, results, source, destination),
+                &to.without_control,
+            ) {
+                (Ok(proof), _) => {
+                    cell.proven_by = Some(proof);
+                    if !shows_working_network(spec, observations) {
+                        cell.unproven = Some(format!(
+                            "{from} reached nothing in this round, so its own network could be the \
+                             cause."
+                        ));
+                    }
+                    (CellResult::Pass, blocked)
+                }
+                (Err(_), Some(reason)) => {
+                    cell.unproven = Some(reason.clone());
+                    (CellResult::Pass, blocked)
+                }
+                (Err(problem), None) => (
+                    CellResult::Error,
+                    format!("{from} can't reach {to_name}, but {problem}."),
+                ),
+            }
+        }
+        (Declared::Nothing, Outcome::Reached) => (
+            CellResult::Warn,
+            format!("{from} can reach {to_name}. Nothing declares whether it should."),
+        ),
+        (Declared::Nothing, Outcome::Blocked) => {
+            (CellResult::Skip, format!("{from} can't reach {to_name}."))
+        }
+        (Declared::Nothing, Outcome::Inconclusive) => (CellResult::Skip, inconclusive),
+    };
+    cell
+}
+
+/// Another source that reached the destination, which shows that it is up.
+///
+/// Any will do, since a network policy is the only difference that matters between
+/// them. Returns why there is none otherwise.
+fn find_proof<'a>(
+    spec: &'a NetworkMatrixSpec,
+    results: &'a [SourceResult],
+    source: usize,
+    destination: usize,
+) -> Result<&'a str, String> {
+    let blocked = &spec.sources[source];
+    let SourceResult::Observed(own) = &results[source] else {
+        return Err("it has no results".into());
+    };
+    let target = control::Destination::from_spec(&spec.destinations[destination].rule())?;
+
+    let mut problem = None;
+    for (other, result) in spec.sources.iter().zip(results) {
+        let SourceResult::Observed(observations) = result else {
+            continue;
+        };
+        let observation = observations.destinations.get(destination);
+        if observation.is_none_or(|observation| observation.outcome != Outcome::Reached) {
+            continue;
+        }
+        match target.check_shared(
+            other.namespace == blocked.namespace,
+            [&own.name_resolution, &observations.name_resolution],
+        ) {
+            Ok(()) => return Ok(&other.name),
+            Err(err) => {
+                problem.get_or_insert(format!(
+                    "that {} did doesn't show that it is blocked: {err}",
+                    other.name
+                ));
+            }
+        }
+    }
+    Err(problem
+        .unwrap_or_else(|| "no source did in this round, so the destination could be down".into()))
+}
+
+/// Whether anything suggests that the pod of a source had a network at all.
+///
+/// A blocked connection to a name does, because the name was looked up first.
+fn shows_working_network(spec: &NetworkMatrixSpec, observations: &Observations) -> bool {
+    let checks = spec.destinations.iter().zip(&observations.destinations);
+    checks
+        .into_iter()
+        .any(|(destination, observation)| match observation.outcome {
+            Outcome::Reached => true,
+            Outcome::Blocked => control::Destination::from_spec(&destination.rule())
+                .is_ok_and(|destination| !destination.is_address()),
+            Outcome::Inconclusive => false,
+        })
 }
 
 impl Summary {
     pub fn of(cells: &[Cell]) -> Self {
         let mut summary = Self::default();
         for cell in cells {
+            summary.unproven += usize::from(cell.unproven.is_some());
             match cell.result {
+                CellResult::Pass => summary.pass += 1,
+                CellResult::Fail => summary.fail += 1,
                 CellResult::Warn => summary.warn += 1,
                 CellResult::Error => summary.error += 1,
                 CellResult::Skip => summary.skip += 1,
@@ -252,7 +466,11 @@ impl Summary {
 }
 
 /// The observations in the output of a probe that checked every destination.
-pub fn parse_probe_output(output: &str, destinations: usize) -> SourceResult {
+pub fn parse_probe_output(
+    output: &str,
+    destinations: usize,
+    name_resolution: NameResolution,
+) -> SourceResult {
     let output: serde_json::Value = match serde_json::from_str(output) {
         Ok(output) => output,
         Err(err) => {
@@ -279,7 +497,12 @@ pub fn parse_probe_output(output: &str, destinations: usize) -> SourceResult {
                     .into(),
             )
         },
-        SourceResult::Observations,
+        |destinations| {
+            SourceResult::Observed(Observations {
+                destinations,
+                name_resolution,
+            })
+        },
     )
 }
 
@@ -307,22 +530,7 @@ pub fn probe_config(spec: &NetworkMatrixSpec) -> serde_json::Value {
         .destinations
         .iter()
         .map(|destination| {
-            // The probe checks a destination again if it is blocked and expected to
-            // be. Only `data.outcome` is used, not whether the rule passes.
-            let mut rule = serde_json::json!({
-                "name": destination.name,
-                "timeout": destination.timeout_seconds,
-                "expected": "fail",
-            });
-            if let Some(tcp) = &destination.tcp {
-                rule["type"] = "tcp".into();
-                rule["host"] = tcp.host.clone().into();
-                rule["port"] = tcp.port.into();
-            } else if let Some(http) = &destination.http {
-                rule["type"] = "http".into();
-                rule["url"] = http.url.clone().into();
-            }
-            serde_json::json!({"name": destination.name, "rules": [rule]})
+            serde_json::json!({"name": destination.name, "rules": [destination.rule()]})
         })
         .collect();
     serde_json::json!({ "assertions": assertions })
@@ -372,8 +580,8 @@ pub mod tests {
     }
 
     pub fn observed(outcomes: &[Outcome]) -> SourceResult {
-        SourceResult::Observations(
-            outcomes
+        SourceResult::Observed(Observations {
+            destinations: outcomes
                 .iter()
                 .map(|outcome| Observation {
                     outcome: *outcome,
@@ -382,7 +590,8 @@ pub mod tests {
                     error: None,
                 })
                 .collect(),
-        )
+            name_resolution: NameResolution::default(),
+        })
     }
 
     #[test]
@@ -440,17 +649,20 @@ pub mod tests {
                 "exception": "503 Server Error for url: http://payments?token=secret",
             }}]},
         ]});
-        let result = parse_probe_output(&output.to_string(), 2);
+        let result = parse_probe_output(&output.to_string(), 2, NameResolution::default());
         assert_eq!(
             json!(result),
-            json!({"observations": [
-                {
-                    "outcome": "blocked",
-                    "time": 1_767_225_600,
-                    "error": "Connection timed out after 5s",
-                },
-                {"outcome": "reached", "statusCode": 503, "error": "HTTPError"},
-            ]})
+            json!({"observed": {
+                "destinations": [
+                    {
+                        "outcome": "blocked",
+                        "time": 1_767_225_600,
+                        "error": "Connection timed out after 5s",
+                    },
+                    {"outcome": "reached", "statusCode": 503, "error": "HTTPError"},
+                ],
+                "nameResolution": {},
+            }})
         );
     }
 
@@ -466,7 +678,7 @@ pub mod tests {
             json!({"assertions": [complete, result(json!({"connected": true}))]}).to_string(),
             json!({"assertions": [complete, result(json!({"outcome": "new"}))]}).to_string(),
         ] {
-            let result = parse_probe_output(&output, 2);
+            let result = parse_probe_output(&output, 2, NameResolution::default());
             assert!(matches!(result, SourceResult::Error(_)), "{output}");
         }
     }
@@ -500,5 +712,144 @@ pub mod tests {
         assert_ne!(spec_hash(&spec), hash);
         // Test vector of FNV-1a
         assert_eq!(short_hash("a"), "af63dc4c8601ec8c");
+    }
+
+    /// The results of the three sources for one destination, in order.
+    fn judge_one(destination: serde_json::Value, results: &[SourceResult]) -> Vec<CellResult> {
+        let spec = declared(destination);
+        judge(&spec, results)
+            .iter()
+            .map(|cell| cell.result)
+            .collect()
+    }
+
+    /// Sources `a` and `b` are in namespace `x`, and `c` is in `y`.
+    fn declared(mut destination: serde_json::Value) -> NetworkMatrixSpec {
+        if destination["tcp"].is_null() {
+            destination["tcp"] = json!({"host": "db.data.svc", "port": 5432});
+        }
+        destination["name"] = json!("db");
+        let source = |name: &str, namespace: &str| {
+            json!({
+                "name": name,
+                "namespace": namespace,
+                "workloadRef": {"kind": "Deployment", "name": name},
+            })
+        };
+        serde_json::from_value(json!({
+            "sources": [source("a", "x"), source("b", "x"), source("c", "y")],
+            "destinations": [destination],
+        }))
+        .unwrap()
+    }
+
+    const REACHED: &[Outcome] = &[Outcome::Reached];
+    const BLOCKED: &[Outcome] = &[Outcome::Blocked];
+    const INCONCLUSIVE: &[Outcome] = &[Outcome::Inconclusive];
+
+    #[test]
+    fn declared_access_is_judged_and_the_rest_reported() {
+        let judge = |destination: serde_json::Value, outcomes: [&[Outcome]; 3]| {
+            judge_one(destination, &outcomes.map(observed))
+        };
+        use CellResult::*;
+
+        let listed = json!({"allowFrom": ["a"], "denyFrom": ["b"]});
+        assert_eq!(
+            judge(listed.clone(), [REACHED, BLOCKED, REACHED]),
+            [Pass, Pass, Warn]
+        );
+        assert_eq!(
+            judge(listed.clone(), [BLOCKED, REACHED, BLOCKED]),
+            [Fail, Fail, Skip]
+        );
+        assert_eq!(judge(listed, [INCONCLUSIVE; 3]), [Fail, Error, Skip]);
+
+        let closed = json!({"allowFrom": ["a"], "unlistedSources": "Deny"});
+        assert_eq!(
+            judge(closed.clone(), [REACHED, BLOCKED, REACHED]),
+            [Pass, Pass, Fail]
+        );
+        // A destination that is down looks blocked to everyone.
+        assert_eq!(judge(closed, [BLOCKED; 3]), [Fail, Error, Error]);
+    }
+
+    #[test]
+    fn one_broken_source_does_not_take_the_proof_away() {
+        let spec = declared(json!({"allowFrom": ["a", "b"], "denyFrom": ["c"]}));
+        let results = [observed(BLOCKED), observed(REACHED), observed(BLOCKED)];
+        let cells = judge(&spec, &results);
+        assert_eq!(cells[0].result, CellResult::Fail);
+        assert_eq!(cells[2].result, CellResult::Pass);
+        assert_eq!(cells[2].proven_by, Some("b"));
+
+        let results = [
+            SourceResult::Error("crashed".into()),
+            observed(REACHED),
+            observed(BLOCKED),
+        ];
+        assert_eq!(judge(&spec, &results)[2].proven_by, Some("b"));
+    }
+
+    #[test]
+    fn a_name_that_can_differ_between_sources_proves_nothing() {
+        let destination = |host| {
+            json!({
+                "tcp": {"host": host, "port": 1},
+                "allowFrom": ["a"],
+                "unlistedSources": "Deny",
+            })
+        };
+        let results = [observed(REACHED), observed(BLOCKED), observed(BLOCKED)];
+        use CellResult::*;
+        // In the namespace of `a`, `db` is the same Service, but not in that of `c`.
+        assert_eq!(judge_one(destination("db"), &results), [Pass, Pass, Error]);
+        assert_eq!(
+            judge_one(destination("10.0.0.1"), &results),
+            [Pass, Pass, Pass]
+        );
+
+        let mut results = results;
+        if let SourceResult::Observed(observations) = &mut results[1] {
+            observations.name_resolution =
+                serde_json::from_value(json!({"dnsPolicy": "Default"})).unwrap();
+        }
+        assert_eq!(
+            judge_one(destination("db.data.svc"), &results),
+            [Pass, Error, Pass]
+        );
+        assert_eq!(
+            judge_one(destination("10.0.0.1"), &results),
+            [Pass, Pass, Pass]
+        );
+    }
+
+    #[test]
+    fn a_pass_says_whether_something_else_could_be_the_cause() {
+        let unproven = |spec: &NetworkMatrixSpec, results: &[SourceResult]| {
+            let cells = judge(spec, results);
+            assert!(cells.iter().all(|cell| cell.result == CellResult::Pass));
+            Summary::of(&cells).unproven
+        };
+        let address = json!({"host": "169.254.169.254", "port": 80});
+        let nobody = declared(json!({
+            "tcp": address,
+            "unlistedSources": "Deny",
+            "withoutControl": "Nothing may reach it.",
+        }));
+        assert_eq!(unproven(&nobody, &[BLOCKED; 3].map(observed)), 3);
+
+        // Nothing shows that the pods of `b` and `c` had a network.
+        let mut one = declared(json!({
+            "tcp": address,
+            "allowFrom": ["a"],
+            "unlistedSources": "Deny",
+        }));
+        let results = [REACHED, BLOCKED, BLOCKED].map(observed);
+        assert_eq!(unproven(&one, &results), 2);
+
+        // With a name, looking it up shows that.
+        one.destinations[0].tcp.as_mut().unwrap().host = "db.data.svc".into();
+        assert_eq!(unproven(&one, &results), 0);
     }
 }

@@ -23,11 +23,13 @@ use kube::runtime::controller::Action;
 use kube::{Resource, ResourceExt};
 
 use crate::context::{OperatorConfig, OperatorContext};
+use crate::control::NameResolution;
 use crate::crd::common_labels;
 use crate::finished_pods::reset_labels_of_job;
 use crate::matrix::{
-    judge, parse_probe_output, probe_config, short_hash, spec_hash, Cell, MatrixCondition,
-    NetworkMatrix, NetworkMatrixSpec, NetworkMatrixStatus, Round, Source, SourceResult, Summary,
+    judge, parse_probe_output, probe_config, short_hash, spec_hash, Cell, CellResult, Declared,
+    MatrixCondition, NetworkMatrix, NetworkMatrixSpec, NetworkMatrixStatus, Round, Source,
+    SourceResult, Summary,
 };
 use crate::ownership::{create_owned, delete_owned, jobs_controlled_by, pods_of_job, write_owned};
 use crate::reconciler::{
@@ -169,7 +171,7 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
                 write_status(&matrices, &mut matrix, status).await?;
                 return Err(err);
             }
-            for condition in judge_conditions(&matrix.spec, &results, &summary) {
+            for condition in judge_conditions(&matrix.spec, &results, &cells) {
                 set_condition(&mut status, condition, generation, now);
             }
             tracing::info!(name, ?summary, "finished a round");
@@ -292,7 +294,7 @@ fn refresh_conditions(
     } else {
         ("Suspended", "No round has run for this spec.")
     };
-    for kind in ["Ready", "UndeclaredAccess"] {
+    for kind in ["Ready", "Verified", "UndeclaredAccess"] {
         // Keep the reason why the report of the running round can't be written.
         let is_failing = status.conditions.iter().any(|existing| {
             existing.condition_type == kind
@@ -310,15 +312,16 @@ fn refresh_conditions(
 fn judge_conditions(
     spec: &NetworkMatrixSpec,
     results: &[SourceResult],
-    summary: &Summary,
+    cells: &[Cell],
 ) -> Vec<MatrixCondition> {
+    let summary = Summary::of(cells);
     let failed: Vec<_> = spec
         .sources
         .iter()
         .zip(results)
         .filter_map(|(source, result)| match result {
             SourceResult::Error(message) => Some(format!("{}: {message}", source.name)),
-            SourceResult::Observations(_) => None,
+            SourceResult::Observed(_) => None,
         })
         .collect();
     let ready = if failed.is_empty() {
@@ -354,7 +357,45 @@ fn judge_conditions(
             format!("{count} checks reached a destination without this being declared."),
         ),
     };
-    vec![ready, undeclared]
+    vec![ready, verified(cells), undeclared]
+}
+
+/// Whether everything that is declared was found to be true.
+fn verified(cells: &[Cell]) -> MatrixCondition {
+    let declared: Vec<_> = cells
+        .iter()
+        .filter(|cell| cell.declared != Declared::Nothing)
+        .collect();
+    let count = |result| declared.iter().filter(|cell| cell.result == result).count();
+    let total = declared.len();
+    let (failed, errors) = (count(CellResult::Fail), count(CellResult::Error));
+    let unproven = declared.iter().filter(|c| c.unproven.is_some()).count();
+    let (status, reason, message) = if failed > 0 {
+        (
+            "False",
+            "ChecksFailed",
+            format!("{failed} of {total} declared checks failed."),
+        )
+    } else if errors > 0 {
+        (
+            "Unknown",
+            "ChecksInconclusive",
+            format!("{errors} of {total} declared checks have no conclusive result."),
+        )
+    } else if total == 0 {
+        (
+            "Unknown",
+            "NothingDeclared",
+            "No destination has allowFrom, denyFrom or unlistedSources: Deny.".into(),
+        )
+    } else {
+        let mut message = format!("All {total} declared checks passed.");
+        if unproven > 0 {
+            message += &format!(" {unproven} of them could have another cause.");
+        }
+        ("True", "ChecksPassed", message)
+    };
+    condition("Verified", status, reason, message)
 }
 
 /// Write the status if it changed. Fails if the matrix did in the meantime.
@@ -463,7 +504,7 @@ async fn result_of_job(
         let namespace = job.namespace().unwrap_or_default();
         let pods: Api<Pod> = Api::namespaced(ctx.kube_client.clone(), &namespace);
         match read_probe_output(&pods, pod).await {
-            Ok(output) => parse_probe_output(&output, destinations),
+            Ok(output) => parse_probe_output(&output, destinations, name_resolution(job)),
             Err(err) if finished_before(job, Utc::now().timestamp() - LOG_DEADLINE) => {
                 SourceResult::Error(err.to_string())
             }
@@ -485,6 +526,14 @@ async fn result_of_job(
         .replace(&job.name_any(), &PostParams::default(), &updated)
         .await?;
     Ok(result)
+}
+
+fn name_resolution(job: &Job) -> NameResolution {
+    let pod = job
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.spec.as_ref());
+    pod.map(NameResolution::of).unwrap_or_default()
 }
 
 /// Whether a Job completed before a time in seconds since the epoch.
@@ -694,7 +743,13 @@ async fn write_report(
     };
     report.data = serde_json::json!({
         "results": report_results(&matrix.spec, cells),
-        "summary": summary,
+        "summary": {
+            "pass": summary.pass,
+            "fail": summary.fail,
+            "warn": summary.warn,
+            "error": summary.error,
+            "skip": summary.skip,
+        },
     });
 
     let reports: Api<DynamicObject> = Api::all_with(ctx.kube_client.clone(), resource);
@@ -720,6 +775,15 @@ fn report_results(spec: &NetworkMatrixSpec, cells: &[Cell]) -> Vec<serde_json::V
                 .iter()
                 .any(|d| d.name == cell.destination && d.tcp.is_some());
             let mut properties = BTreeMap::new();
+            if cell.declared != Declared::Nothing {
+                properties.insert("declared", serde_json::json!(cell.declared));
+            }
+            if let Some(source) = cell.proven_by {
+                properties.insert("provenBy", source.into());
+            }
+            if let Some(reason) = &cell.unproven {
+                properties.insert("unproven", reason.clone().into());
+            }
             if let Some(observation) = cell.observation {
                 properties.insert("outcome", serde_json::json!(observation.outcome));
                 if let Some(code) = observation.status_code {
@@ -940,7 +1004,7 @@ mod tests {
         let cells = judge(&matrix.spec, &results);
         let summary = Summary::of(&cells);
         let start = time("2026-01-01T00:00:00Z");
-        for condition in judge_conditions(&matrix.spec, &results, &summary) {
+        for condition in judge_conditions(&matrix.spec, &results, &cells) {
             set_condition(&mut status, condition, Some(1), start);
         }
         status.summary = Some(summary);
@@ -953,6 +1017,7 @@ mod tests {
             conditions(&status),
             [
                 ("Ready", "True", "RoundComplete", Some(2)),
+                ("Verified", "Unknown", "NothingDeclared", Some(2)),
                 ("UndeclaredAccess", "True", "AccessFound", Some(2)),
             ]
         );
@@ -965,6 +1030,7 @@ mod tests {
             conditions(&status),
             [
                 ("Ready", "Unknown", "Suspended", Some(3)),
+                ("Verified", "Unknown", "Suspended", Some(3)),
                 ("UndeclaredAccess", "Unknown", "Suspended", Some(3)),
             ]
         );
@@ -982,13 +1048,50 @@ mod tests {
         let conditions = |second| {
             let results = [failed.clone(), observed(&[Outcome::Blocked, second])];
             let cells = judge(&spec, &results);
-            judge_conditions(&spec, &results, &Summary::of(&cells))
+            judge_conditions(&spec, &results, &cells)
                 .into_iter()
                 .map(|condition| condition.status)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(conditions(Outcome::Blocked), ["False", "Unknown"]);
-        assert_eq!(conditions(Outcome::Reached), ["False", "True"]);
+        assert_eq!(
+            conditions(Outcome::Blocked),
+            ["False", "Unknown", "Unknown"]
+        );
+        assert_eq!(conditions(Outcome::Reached), ["False", "Unknown", "True"]);
+    }
+
+    #[test]
+    fn verified_is_about_declared_access_only() {
+        let mut spec = spec();
+        spec.destinations[0].allow_from = vec!["orders".into()];
+        let status = |storefront: SourceResult, orders| {
+            let results = [storefront, observed(&[orders, Outcome::Blocked])];
+            let condition = verified(&judge(&spec, &results));
+            (condition.status, condition.reason)
+        };
+        let expected = |status: &str, reason: &str| (status.into(), reason.into());
+        // The storefront isn't listed, so it makes no difference.
+        for storefront in [
+            SourceResult::Error("no such workload".into()),
+            observed(&[Outcome::Reached, Outcome::Reached]),
+        ] {
+            assert_eq!(
+                status(storefront.clone(), Outcome::Reached),
+                expected("True", "ChecksPassed")
+            );
+            assert_eq!(
+                status(storefront, Outcome::Blocked),
+                expected("False", "ChecksFailed")
+            );
+        }
+
+        spec.destinations[0].unlisted_sources = crate::matrix::UnlistedSources::Deny;
+        let results = [
+            SourceResult::Error("no such workload".into()),
+            observed(&[Outcome::Reached, Outcome::Blocked]),
+        ];
+        let condition = verified(&judge(&spec, &results));
+        assert_eq!(condition.reason, "ChecksInconclusive");
     }
 
     #[test]
@@ -1010,8 +1113,8 @@ mod tests {
             })
             .collect();
         let mut result = observed(&[Outcome::Inconclusive; 20]);
-        if let SourceResult::Observations(observations) = &mut result {
-            for observation in observations {
+        if let SourceResult::Observed(observations) = &mut result {
+            for observation in &mut observations.destinations {
                 observation.error = Some("e".repeat(100));
             }
         }

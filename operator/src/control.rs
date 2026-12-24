@@ -283,7 +283,7 @@ fn find_problem(
         ))?,
     ];
     for destination in [&own_destination, &destination] {
-        destination.check_shared(same_namespace, &resolutions)?;
+        destination.check_shared(same_namespace, resolutions.each_ref())?;
     }
 
     let own_time = finished_at(result).ok_or("this result has no timestamp")?;
@@ -438,7 +438,7 @@ impl NameResolution {
 
 /// Where a tcp or http check connects to.
 #[derive(Debug)]
-struct Destination {
+pub struct Destination {
     /// Without the dot at the end that makes a name fully qualified.
     host: String,
     port: u16,
@@ -447,7 +447,7 @@ struct Destination {
 
 impl Destination {
     /// Read the destination from the `spec` that the probe reports with a result.
-    fn from_spec(spec: &Value) -> Result<Self, String> {
+    pub fn from_spec(spec: &Value) -> Result<Self, String> {
         let destination = match spec["type"].as_str() {
             Some("tcp") => spec["host"]
                 .as_str()
@@ -488,11 +488,16 @@ impl Destination {
         self.host == other.host && self.port == other.port
     }
 
+    /// Whether connecting to it involves no name lookup.
+    pub fn is_address(&self) -> bool {
+        self.host.parse::<IpAddr>().is_ok()
+    }
+
     /// Reject names and addresses that can mean something else in the other pod.
-    fn check_shared(
+    pub fn check_shared(
         &self,
         same_namespace: bool,
-        resolutions: &[NameResolution; 2],
+        resolutions: [&NameResolution; 2],
     ) -> Result<(), String> {
         let address = self.host.parse::<IpAddr>().ok();
         let is_local = match address {
@@ -515,7 +520,7 @@ impl Destination {
         if resolutions.iter().any(|dns| dns.has_alias(&self.host)) {
             return Err(format!(
                 "\"{}\" is in the hostAliases of a probe pod, so it can be a different destination \
-                 for each; use an IP address in both rules",
+                 for each; use an IP address instead",
                 self.host
             ));
         }
@@ -523,7 +528,7 @@ impl Destination {
         if (&own.dns_policy, &own.dns_config) != (&control.dns_policy, &control.dns_config) {
             return Err(format!(
                 "the two probe pods have different DNS settings, so \"{}\" can be a different \
-                 destination for each; use an IP address in both rules",
+                 destination for each; use an IP address instead",
                 self.host
             ));
         }
@@ -533,7 +538,7 @@ impl Destination {
         if is_relative && !same_namespace {
             return Err(format!(
                 "\"{}\" can be a different destination in each namespace; use an IP address or a \
-                 full name in both rules, such as \"<service>.<namespace>.svc\" or a name that ends \
+                 full name instead, such as \"<service>.<namespace>.svc\" or a name that ends \
                  with a dot",
                 self.host
             ));
