@@ -12,9 +12,17 @@
 - If you alert on failed PolicyReport results, alert on `error` as well.
 - Namespaces that block DNS should use an IP address in `expected: fail` rules. The compliance examples now do.
 - **HTTP rules that set `body` are now rejected.** The field was silently ignored, so the check sent an empty request and could still pass. Use `json` instead. A `json` field was ignored too, and is now sent.
+- **A validation pattern that can't be evaluated no longer satisfies `expected: fail`.** A misspelled key such as `data['status_code']` used to pass even though the destination answered. It is now `error` if the check got a response, and always if the pattern uses a variable or function that doesn't exist. A key that is missing because there was no response still counts as a false pattern. `internal` rules have no destination that could be blocked, so a missing context key is always an `error`.
+- **A validation pattern must evaluate to `true` or `false`.** Other results are now `error`, for both values of `expected`. They used to be judged by whether they were empty, so `data.body` passed for any text, including `false`. Compare the value instead, for example `size(data.A) > 0` rather than `size(data.A)`.
+- **`expected` must be `pass` or `fail`, and `type` must be a supported check.** A value such as `Fail` was silently treated as `pass`. An invalid rule now stops the run before any check is made, including rules in other assertions of the same configuration.
+- **`expected: pass` on an `http` or `tcp` rule is now `error` if the check was inconclusive**, even though the pattern is true. `data.connected == false` used to pass for a hostname that doesn't resolve. If the pattern should decide, make it read `data.outcome`. This also affects patterns that match a DNS error or a read timeout in `data.error`, `data.exception` or `data['exception-type']`: add `&& data.outcome == 'inconclusive'` to those.
+- **The NetworkAssertion CRD now validates `spec.rules`.** At least one rule is required, each with a `name` and a supported `type`, and `expected` must be `pass`, `fail` or a template. Existing objects that break these rules stay in the cluster and still get status updates, but have to be corrected before they can be changed. Find them before upgrading, since GitOps tools will fail to sync them.
 
 ### CLI
 
+- `netcheck run --exit-code` exits with code 3 if any rule has the status `fail` or `error`, for use in CI. Without it, the exit code is still 0 once all checks have run.
+- Results explain in `message` why a validation pattern could not be evaluated. The message never quotes the data, which can contain secrets.
+- The documented DNS pattern `data['A'].contains('192.0.2.1')` never worked, because `contains` only applies to strings. The examples now use `'192.0.2.1' in data['A']`.
 - **JSON request bodies** for HTTP checks ([#352](https://github.com/hardbyte/netchecks/issues/352)): set `json` on an HTTP rule in the CLI configuration or a `NetworkAssertion`, or pass `--json` to `netcheck http`. Templates in the body keep their types, so numbers, booleans, nulls, objects and arrays are sent as such.
 - The request body, and the response headers, body and error details of a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
 - `http` and `tcp` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.

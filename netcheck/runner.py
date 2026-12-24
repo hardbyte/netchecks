@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import re
 
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE, dns_lookup_check
 from netcheck.checks.http import (
@@ -19,10 +20,39 @@ from netcheck.checks.postgres import (
 )
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE, tcp_check
 from netcheck.context import LazyFileLoadingDict, replace_json_template, replace_template
-from netcheck.validation import NetcheckConfigError, evaluate_cel_with_context
+from netcheck.validation import NetcheckConfigError, RuleEvaluation, evaluate_validation_rule
 from netcheck.version import NETCHECK_VERSION, OUTPUT_JSON_VERSION
 
 logger = logging.getLogger("netcheck.runner")
+
+# The NetworkAssertion CRD lists the same values
+RULE_TYPES = ("dns", "http", "tcp", "internal", "postgres", "postgres-grants")
+EXPECTED_VALUES = ("pass", "fail")
+
+_OUTCOME_REFERENCE = re.compile(r"""\bdata\s*(?:\.\s*outcome\b|\[\s*(['"])outcome\1\s*\])""")
+
+
+def validate_rule(rule: dict):
+    """
+    Check the options of a rule without running it.
+
+    Raises:
+        NetcheckConfigError: If the rule can't be run as written. Values can come from a template, so
+            the message doesn't quote them.
+    """
+    if rule.get("type") not in RULE_TYPES:
+        raise NetcheckConfigError(f"'type' must be one of {', '.join(RULE_TYPES)}")
+    validate_expected(rule)
+    for pattern in (rule.get("validation"), (rule.get("validate") or {}).get("pattern")):
+        if pattern is not None and not isinstance(pattern, str):
+            raise NetcheckConfigError("The validation pattern must be a string")
+    if rule["type"] == "http":
+        validate_http_rule(rule)
+
+
+def validate_expected(rule: dict):
+    if rule.get("expected") not in (None, *EXPECTED_VALUES):
+        raise NetcheckConfigError("'expected' must be 'pass' or 'fail'")
 
 
 def run_from_config(
@@ -81,12 +111,11 @@ def run_from_config(
     # Reject invalid rules before any check runs, since a request may have side effects
     for assertion in netchecks_config["assertions"]:
         for rule in assertion["rules"]:
-            if rule["type"] == "http":
-                try:
-                    validate_http_rule(rule)
-                except NetcheckConfigError as e:
-                    rule_name = rule.get("name", "unnamed")
-                    raise NetcheckConfigError(f"Assertion '{assertion['name']}', rule '{rule_name}': {e}") from None
+            try:
+                validate_rule(rule)
+            except NetcheckConfigError as e:
+                rule_name = rule.get("name", "unnamed")
+                raise NetcheckConfigError(f"Assertion '{assertion['name']}', rule '{rule_name}': {e}") from None
 
     # Run each test
     for assertion in netchecks_config["assertions"]:
@@ -128,6 +157,8 @@ def check_individual_assertion(
     """
     if include_payload is None:
         include_payload = include_context
+
+    validate_expected(test_config)
 
     match test_type:
         case "dns":
@@ -222,7 +253,8 @@ def check_individual_assertion(
             raise ValueError("validation_context cannot contain a 'data' or 'spec' key")
         test_detail.update(validation_context)
 
-    passed = evaluate_cel_with_context(test_detail, validation_rule)
+    evaluation = evaluate_validation_rule(test_detail, validation_rule)
+    passed = evaluation.passed
 
     # Remove the context from the `test_detail` object
     if not include_context and validation_context is not None:
@@ -258,6 +290,16 @@ def check_individual_assertion(
             test_detail["message"] = message
     else:
         test_detail["status"] = "pass" if passed else "fail"
+        if evaluation.error is not None and not uses_default_rule:
+            without_response = "" if _has_response(test_type, test_detail["data"]) else " without a response"
+            test_detail["message"] = f"Could not evaluate the validation rule{without_response}: {evaluation.error}"
+
+    unproven = _reason_result_is_unproven(
+        test_type, test_detail["data"], validation_rule, evaluation, test_config.get("expected") == "fail"
+    )
+    if unproven is not None:
+        test_detail["status"] = "error"
+        test_detail["message"] = unproven
 
     return test_detail
 
@@ -281,3 +323,51 @@ def _status_when_expected_to_fail(data: dict, passed: bool, uses_default_rule: b
         detail = f"HTTP status {data['status-code']}" if "status-code" in data else data.get("exception")
         return "fail", f"Expected the destination to be blocked, but it was reached: {detail}"
     return "pass", None
+
+
+def _reason_result_is_unproven(
+    test_type: str, data: dict, validation_rule: str, evaluation: RuleEvaluation, expected_to_fail: bool
+) -> str | None:
+    """
+    Explain why neither `pass` nor `fail` would be justified, or return None if one of them is.
+    """
+    if evaluation.not_boolean:
+        return f"Invalid validation rule: {evaluation.error}"
+
+    if expected_to_fail:
+        # Without a response, a missing key is what being blocked looks like. With one, it means that
+        # the rule asks for something that isn't there, such as a misspelled key.
+        if evaluation.undefined_name or (evaluation.error is not None and _has_response(test_type, data)):
+            return f"Could not evaluate the validation rule: {evaluation.error}"
+        return None
+
+    # A rule such as `data.connected == false` is also true when no connection was attempted. Reading
+    # the outcome shows that the author has considered that case.
+    if (
+        test_type in ("http", "tcp")
+        and evaluation.passed
+        and data.get("outcome") == Outcome.inconclusive
+        and not _OUTCOME_REFERENCE.search(validation_rule)
+    ):
+        reason = data.get("exception") or data.get("error")
+        return (
+            "Inconclusive, the validation rule is true but the destination may not have been tested. "
+            f"Check data.outcome in the rule if this result is expected: {reason}"
+        )
+    return None
+
+
+def _has_response(test_type: str, data: dict) -> bool:
+    """Whether the check returned the data that validation rules are written against."""
+    match test_type:
+        case "http":
+            return "status-code" in data
+        case "tcp":
+            return data.get("connected") is True
+        case "dns":
+            return data.get("response-code") == "NOERROR"
+        case "postgres" | "postgres-grants":
+            return data.get("success") is True
+        case _:
+            # An internal check has no destination that could be blocked
+            return True

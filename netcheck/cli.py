@@ -6,6 +6,7 @@ from pathlib import Path
 import typer
 from rich import print_json
 from rich.console import Console
+from rich.markup import escape
 
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE
 from netcheck.checks.http import NetcheckHttpMethod
@@ -21,6 +22,9 @@ logger = logging.getLogger("netcheck")
 logging.captureWarnings(True)
 
 err_console = Console(stderr=True)
+
+# Differs from the exit codes for an invalid configuration (1) and invalid arguments (2)
+EXIT_CODE_ASSERTION_FAILED = 3
 
 
 class NetcheckOutputType(str, Enum):
@@ -71,6 +75,12 @@ def run(
     # ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
     disable_redaction: bool = typer.Option(False, "--disable-redaction", is_flag=True),
+    exit_code: bool = typer.Option(
+        False,
+        "--exit-code",
+        is_flag=True,
+        help=f"Exit with code {EXIT_CODE_ASSERTION_FAILED} if the status of any rule is fail or error",
+    ),
 ):
     """
     Carry out all network assertions in given config file.
@@ -91,6 +101,11 @@ def run(
         overall_results.pop("context", None)
 
     print_json(data=overall_results)
+
+    if exit_code and any(
+        result["status"] != "pass" for assertion in overall_results["assertions"] for result in assertion["results"]
+    ):
+        raise typer.Exit(code=EXIT_CODE_ASSERTION_FAILED)
 
 
 @app.command()
@@ -168,7 +183,7 @@ def http(
 
 
 def output_result(result, should_fail, verbose):
-    notify_test_result(result["status"], should_fail, verbose=verbose)
+    notify_test_result(result["status"], should_fail, verbose=verbose, message=result.get("message"))
     print_json(data=result)
 
 
@@ -320,12 +335,12 @@ def postgres(
     output_result(result, should_fail, verbose)
 
 
-def notify_test_result(status, should_fail, verbose=False):
+def notify_test_result(status, should_fail, verbose=False, message=None):
     """Describe a result whose status already accounts for whether the check should fail."""
     if not verbose:
         return
     if status == "error":
-        err_console.print("[yellow]:warning: Inconclusive, the check could not tell whether access is blocked[/]")
+        err_console.print(f"[yellow]:warning: {escape(message or 'The check has no reliable result')}[/]")
     elif should_fail:
         if status == "pass":
             err_console.print("[green]✔ Failed (as expected)[/]")

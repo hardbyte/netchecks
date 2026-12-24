@@ -65,6 +65,7 @@ kind: NetworkAssertion
 metadata:
   name: dns-returns-specific-ip
 spec:
+  rules:
     - name: github-expected-ip
       type: dns
       server: 1.1.1.1
@@ -72,7 +73,7 @@ spec:
       expected: pass
       validate:
         message: DNS requests to cloudflare's 1.1.1.1 should contain a specific IP address for github.com
-        pattern: "data['A'].contains('20.248.137.48')"
+        pattern: "'20.248.137.48' in data['A']"
 ```
 
 ## Writing Custom Rules
@@ -139,6 +140,24 @@ data.
 {% /callout %}
 
 
+## Rules without a true or false answer
+
+A pattern has to evaluate to `true` or `false`. Any other result, such as the text of `data.body`, is reported as an
+`error`. Compare the value instead: `data.body == 'true'`.
+
+A pattern can also fail to evaluate, for example because it reads a key that isn't in the data:
+
+| Situation | `expected: pass` | `expected: fail` |
+| --- | --- | --- |
+| The check got a response, so the key is probably misspelled | `fail` | `error` |
+| The check got no response, so `data['status-code']` and similar keys are missing | `fail` | depends on the [outcome](#asserting-that-access-is-blocked) |
+| The pattern uses a variable or function that doesn't exist | `fail` | `error` |
+
+The `message` of the result gives the reason. It names keys that are written in the pattern, but never quotes the data.
+
+`expected` must be `pass` or `fail`, and defaults to `pass`. The Kubernetes API server rejects a `NetworkAssertion` with
+another value or an unknown `type`. In both the operator and the CLI, an invalid rule stops the run before any check is made.
+
 ## Asserting that access is blocked
 
 Use `expected: fail` on an `http` or `tcp` rule to assert that a destination is blocked. The probe
@@ -155,8 +174,17 @@ If the namespace also blocks DNS, use an IP address so that the check tests the 
 A service that is down looks the same as one that is blocked. Pair the rule with an
 `expected: pass` rule for the same destination from somewhere that should have access.
 
-If you add a `validate.pattern`, the rule passes when the pattern is false, whatever the response. An
-inconclusive check is still an `error`. For example, if a gateway blocks requests by answering 403,
+`expected: fail` is the simplest way to assert that access is blocked. A pattern such as `data.connected == false` with
+`expected: pass` is also true when the hostname doesn't resolve. If the check is inconclusive, an `http` or `tcp` rule
+like that is an `error` too, unless the pattern reads `data.outcome`:
+
+```yaml
+        pattern: "data.outcome == 'blocked'"
+```
+
+If you add a `validate.pattern` to an `expected: fail` rule, it passes when the pattern is false, whatever the response. An
+inconclusive check is still an `error`, and so is a pattern that
+[can't be evaluated](#rules-without-a-true-or-false-answer) on the response. For example, if a gateway blocks requests by answering 403,
 assert that response directly:
 
 ```yaml
