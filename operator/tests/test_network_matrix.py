@@ -254,7 +254,7 @@ def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):
     [
         ({"name": "both", "tcp": API_SERVER["tcp"], "http": {"url": "http://a"}}, "exactly one of tcp and http"),
         ({"name": "neither"}, "exactly one of tcp and http"),
-        ({**API_SERVER, "allowFrom": ["cleint"]}, "can only list names from sources"),
+        ({**API_SERVER, "allowFrom": ["unknown"]}, "can only list names from sources"),
         ({**API_SERVER, "allowFrom": ["client"], "denyFrom": ["client"]}, "both allowFrom and denyFrom"),
         ({**API_SERVER, "denyFrom": ["client"]}, "withoutControl"),
         ({**API_SERVER, "unlistedSources": "Deny"}, "withoutControl"),
