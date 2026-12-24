@@ -5,11 +5,64 @@ description: Run probes with the same labels, identity and runtime as the worklo
 
 Each `NetworkAssertion` runs in its own pod, not inside your workload. A result only tells you about
 your workload if the probe pod is treated the same way, so copy the settings that affect its network
-access into `spec.template`.
+access: name the workload in `spec.workloadRef`, or set them yourself in `spec.template`.
 
 ---
 
-## Supported fields
+## Copying from a workload
+
+{% unreleased %}
+`workloadRef` is ignored. Set the fields yourself in `spec.template`.
+{% /unreleased %}
+
+```yaml
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: storefront-egress
+  namespace: storefront
+spec:
+  schedule: "*/10 * * * *"
+  workloadRef:
+    kind: Deployment
+    name: storefront
+  rules:
+    - name: metadata-service-blocked
+      type: tcp
+      host: 169.254.169.254
+      port: 80
+      expected: fail
+```
+
+`workloadRef` names a `Deployment`, `StatefulSet` or `DaemonSet` in the same namespace. The operator copies
+these settings from its pod template:
+
+- labels and annotations
+- `serviceAccountName`
+- `nodeSelector`, `tolerations` and `affinity`, except `podAntiAffinity`
+- `runtimeClassName`
+- `dnsPolicy`, `dnsConfig` and `hostAliases`
+
+They replace the [settings for all probes](#settings-for-all-probes), and anything in `spec.template` replaces
+them. A scheduled assertion follows changes to the workload within about five minutes. A one-time assertion uses
+the workload as it was when the assertion was created or last edited.
+
+If the workload doesn't exist, no probe runs and the assertion's status has the reason `WorkloadNotFound`.
+Workloads that use the host's network aren't supported, because a probe pod would be treated differently. Their
+status reason is `UnsupportedWorkload`. The `PolicyReport` of an earlier run is kept in both cases, so check the
+timestamps of its results.
+
+The probe is still a separate pod. It doesn't show what happens inside your containers, such as an application's
+proxy settings, or on nodes other than the one it runs on. Netchecks doesn't use an ephemeral container in the
+workload's own pod because those can't be removed, so a scheduled check would add one to the pod on every run.
+
+{% callout title="Injected sidecars" type="warning" %}
+Copied annotations can make a service mesh add a sidecar to the probe pod. A probe's Job only completes if the mesh
+uses native sidecar containers. If it stays `Progressing`, enable them in the mesh or override the annotation
+in `spec.template`.
+{% /callout %}
+
+## Supported template fields
 
 | Field | Use it to |
 | --- | --- |
@@ -31,9 +84,9 @@ There is no `netchecks.io/assertion` label. For a scheduled assertion, don't rep
 `app.kubernetes.io/instance`, because the operator then doesn't find its results.
 {% /unreleased %}
 
-Copy every label that a network policy could select on. That often includes `app.kubernetes.io/name` and
-`app.kubernetes.io/instance`, which Helm charts set on their pods. Netchecks sets those labels on probe pods
-too, but the values in your template replace them. To find the probe pods of an assertion, use the
+If you don't use `workloadRef`, copy every label that a network policy could select on. That often includes
+`app.kubernetes.io/name` and `app.kubernetes.io/instance`, which Helm charts set on their pods. Netchecks sets
+those labels on probe pods too, but the values from your workload or template replace them. To find the probe pods of an assertion, use the
 `netchecks.io/assertion` label, which can't be replaced:
 
 ```shell
@@ -62,9 +115,11 @@ These also see a probe pod that has your workload's labels:
   can make it scale more cautiously.
 - **Pod anti-affinity.** If your workload must not share a node with pods that have its labels, a probe
   can't be scheduled on a node that already runs a replica, and a replica can't be scheduled next to a
-  running probe.
+  running probe. Kubernetes applies the rule of the running replicas even though `workloadRef` doesn't
+  copy it, so the probe stays pending if every eligible node has a replica.
 
-If one of these is a problem, leave out a label that the selector needs but your network policies don't.
+If one of these is a problem, use a different value for a label that the selector needs but your network
+policies don't.
 
 ## Security context
 

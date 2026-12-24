@@ -29,6 +29,8 @@
 
 ### Operator
 
+- **`spec.workloadRef`** runs a probe with the labels, annotations, service account, scheduling, runtime class and DNS settings of a live Deployment, StatefulSet or DaemonSet, instead of a copy in `spec.template` that has to be kept up to date. See [Configuring probe pods](https://netchecks.io/docs/probe-pods).
+- **`control` on `expected: fail` rules** ties the result to a rule of another `NetworkAssertion` that reaches the same destination. A blocked result is reported as `error` instead of `pass` unless the control shows that the destination is up. Controls in another namespace have to allow it with the `netchecks.io/allow-control-from` annotation.
 - **A crashed probe no longer leaves an old `pass` in place.** The operator only looked at probe pods that succeeded, so when a later run crashed, the PolicyReport and status kept the previous result. Once the probe Job has used up its retries, every rule is now reported as `error` with the exit code and the pod to check for logs. If you alert on failed PolicyReport results, alert on `error` as well.
 - A `NetworkAssertion` whose probe crashed now has the status reason `ProbeFailed` instead of staying `Progressing`. While the Job is being retried, the status message describes the last failure ([#42](https://github.com/hardbyte/netchecks/issues/42)).
 - `status.summary` no longer keeps counts from earlier runs, such as `{"pass": 1, "fail": 1}` for a single rule that went from passing to failing.
@@ -46,6 +48,7 @@
 ### Helm Chart
 
 - `probeConfig.imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity` are passed to the operator. They had no effect before.
+- The operator's ClusterRole can `get` Deployments, StatefulSets and DaemonSets, for `spec.workloadRef`.
 - Chart version bumped to **0.6.0**.
 
 ## 0.11.0
