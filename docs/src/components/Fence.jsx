@@ -3,6 +3,9 @@ import React from "react";
 import { Fragment } from 'react'
 import { Highlight } from 'prism-react-renderer'
 
+// Colours come from prism.css. Without a theme the library applies its own inline styles.
+const plainTheme = { plain: {}, styles: [] }
+
 export function Fence({ children, language }) {
   const [copied, setCopied] = React.useState(false);
   const resetCopy = React.useRef();
@@ -26,14 +29,23 @@ export function Fence({ children, language }) {
       <Highlight
       code={children.trimEnd()}
       language={language ?? 'text'}
-      theme={undefined}
+      theme={plainTheme}
     >
       {({ className, style, tokens, getTokenProps }) => (
-        <div className="relative">
-          <span className="absolute top-0 right-0 mt-3 mr-3">
-            {copied ? <CopiedIcon /> : <CopyIcon onClick={onCopyCode} />}
-          </span>
-          <pre className={`${className} mr-10`} style={style}>
+        <div className="fence relative">
+          <button
+            type="button"
+            onClick={onCopyCode}
+            aria-label={copied ? 'Copied' : 'Copy code'}
+            className="absolute right-2 top-2 rounded-md bg-slate-800 p-1.5 text-slate-300 hover:text-white"
+          >
+            {copied ? <CopiedIcon /> : <CopyIcon />}
+          </button>
+          <pre
+            className={`${className} overflow-x-auto rounded-lg bg-slate-900 p-4 pr-14 font-mono text-sm leading-6 dark:bg-slate-950 dark:ring-1 dark:ring-slate-800`}
+            style={style}
+            tabIndex={0}
+          >
           <code>
             {tokens.map((line, lineIndex) => (
               <Fragment key={lineIndex}>
@@ -67,8 +79,7 @@ const CopyIcon = (props) => (
     shapeRendering="geometricPrecision"
     strokeLinejoin="round"
     strokeLinecap="round"
-    role="button"
-    aria-label="Copy"
+    aria-hidden="true"
     {...props}
   >
     <path d="M8 17.929H6c-1.105 0-2-.912-2-2.036V5.036C4 3.91 4.895 3 6 3h8c1.105 0 2 .911 2 2.036v1.866m-6 .17h8c1.105 0 2 .91 2 2.035v10.857C20 21.09 19.105 22 18 22h-8c-1.105 0-2-.911-2-2.036V9.107c0-1.124.895-2.036 2-2.036z" />
@@ -80,7 +91,7 @@ const CopiedIcon = () => (
     width="20"
     height="20"
     fill="currentColor"
-    aria-label="Copied"
+    aria-hidden="true"
     viewBox="0 0 1024 1024"
     xmlns="http://www.w3.org/2000/svg"
   >

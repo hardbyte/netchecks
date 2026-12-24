@@ -18,6 +18,10 @@ The netchecks operator:
 Each probe pod uses the `netchecks` docker image to run the tests that make up a particular network assertion.
 
 
+{% unreleased %}
+Reporting `error` for a probe that crashed. The current release keeps the previous result.
+{% /unreleased %}
+
 {% architecture-diagram /%}
 
 ---

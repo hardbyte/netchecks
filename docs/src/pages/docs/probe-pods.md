@@ -23,6 +23,10 @@ Other fields in the template are ignored.
 
 ## Testing a sandboxed workload
 
+{% unreleased %}
+`runtimeClassName` is ignored in the current release. The other fields work.
+{% /unreleased %}
+
 AI agents and other untrusted code often run under a sandboxed runtime, which can have its own network
 stack. This example checks what a pod with an agent's labels, service account and runtime can reach:
 

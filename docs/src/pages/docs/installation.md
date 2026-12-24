@@ -1,6 +1,6 @@
 ---
 title: Installation
-description: Install Netchecks in a Kubernetes Cluster 
+description: Install Netchecks in a Kubernetes cluster.
 ---
 
 Netchecks operator is installed via Helm or directly via Kubernetes manifests.
@@ -27,7 +27,11 @@ helm upgrade --install netchecks netchecks/netchecks -n netchecks --create-names
 
 ### Static Manifests
 
-Alternatively, install the NetworkAssertion CRDs and the Netchecks operator with:
+{% callout type="warning" title="Development build" %}
+This manifest runs the images built from the `main` branch, not a release. Use Helm for anything you depend on.
+{% /callout %}
+
+Install the CRDs and the operator without Helm:
 
 ```shell
 kubectl apply -f https://github.com/hardbyte/netchecks/raw/main/operator/manifests/deploy.yaml

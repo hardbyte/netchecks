@@ -141,6 +141,11 @@ data.
 
 ## Asserting that access is blocked
 
+{% unreleased %}
+In the current release there is no `outcome`. A rule with `expected: fail` passes whenever the check doesn't
+succeed, including when the hostname doesn't resolve or the server answers with an error.
+{% /unreleased %}
+
 Use `expected: fail` on an `http` or `tcp` rule to assert that a destination is blocked. The probe
 records an `outcome`, which decides the result when the rule has no custom `validate.pattern`:
 

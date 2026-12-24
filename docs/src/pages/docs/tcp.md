@@ -82,6 +82,10 @@ spec:
         message: Web tier must not directly access database tier.
 ```
 
+{% unreleased %}
+`outcome` is not reported. A hostname that doesn't resolve gives a `pass` for `expected: fail`.
+{% /unreleased %}
+
 The hostname has to resolve. Otherwise the result is an `error`, because the connection was never
 attempted. See [asserting that access is blocked](custom-validation-rules#asserting-that-access-is-blocked).
 
