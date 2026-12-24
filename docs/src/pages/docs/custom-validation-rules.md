@@ -109,7 +109,7 @@ The following keys are available in the `data` object for HTTP checks:
 - `status-code` - the HTTP status code
 - `body` - the HTTP response body
 - `headers` - the HTTP response headers
-- `outcome` - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
+- `outcome` (unreleased) - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
 
 
 {% callout title="Redaction" type="warning" %}
@@ -140,6 +140,11 @@ data.
 
 
 ## Asserting that access is blocked
+
+{% unreleased %}
+In the current release there is no `outcome`. A rule with `expected: fail` passes whenever the check doesn't
+succeed, including when the hostname doesn't resolve or the server answers with an error.
+{% /unreleased %}
 
 Use `expected: fail` on an `http` or `tcp` rule to assert that a destination is blocked. The probe
 records an `outcome`, which decides the result when the rule has no custom `validate.pattern`:

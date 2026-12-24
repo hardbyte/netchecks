@@ -13,10 +13,18 @@ In this documentation, we'll cover how to set up alerting using Netchecks, Kyver
 Before proceeding, make sure you have installed the following components:
 
 * [Netchecks operator](installation)
-* [Kyverno Policy Reporter](https://kyverno.github.io/policy-reporter/) (optionally installed alongside Netchecks)
+* [Kyverno Policy Reporter](https://kyverno.github.io/policy-reporter/) (off by default in the Netchecks chart, see below)
 * [Prometheus](https://prometheus.io/)
 * [Grafana](https://grafana.com/)
 
+
+To install Policy Reporter with Netchecks, enable it in the Helm chart:
+
+```shell
+helm upgrade --install netchecks netchecks/netchecks \
+  -n netchecks --create-namespace \
+  --set policy-reporter.enabled=true
+```
 
 ## Configure Alerting Rules in Prometheus
 
@@ -43,6 +51,10 @@ spec:
         summary: Policy is failing (instance {{ $labels.instance }})
         description: "Policy {{ $labels.name }} is failing or inconclusive.\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
 ```
+
+{% unreleased %}
+Rules that report `error` for an inconclusive check. The alert above is safe to use with either version.
+{% /unreleased %}
 
 This configuration defines an alerting rule *FailingPolicy*. The rule triggers a warning alert when any 
 policy reports a failure, or an error because a check was inconclusive. The alert includes details about the failing policy, its value, and associated labels.

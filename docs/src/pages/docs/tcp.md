@@ -82,6 +82,10 @@ spec:
         message: Web tier must not directly access database tier.
 ```
 
+{% unreleased %}
+`outcome` is not reported. A hostname that doesn't resolve gives a `pass` for `expected: fail`.
+{% /unreleased %}
+
 The hostname has to resolve. Otherwise the result is an `error`, because the connection was never
 attempted. See [asserting that access is blocked](custom-validation-rules#asserting-that-access-is-blocked).
 
@@ -102,7 +106,7 @@ You can write custom CEL validation rules to inspect the probe result data:
 The `data` object contains:
 - `connected` (bool) — whether the TCP connection was established
 - `error` (string or null) — error message if the connection failed
-- `outcome` (string) — `reached`, `blocked` or `inconclusive`
+- `outcome` (string, unreleased) — `reached`, `blocked` or `inconclusive`
 - `startTimestamp` — ISO 8601 timestamp when the check began
 - `endTimestamp` — ISO 8601 timestamp when the check completed
 

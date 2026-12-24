@@ -73,6 +73,10 @@ spec:
 
 ## JSON Request Body
 
+{% unreleased %}
+The current release ignores `json` and sends an empty request.
+{% /unreleased %}
+
 Set `json` to send a JSON document with a `post`, `put` or `patch` request. Netchecks sends it with
 `Content-Type: application/json`, unless the rule sets another JSON content type such as
 `application/merge-patch+json`.
