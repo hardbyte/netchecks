@@ -1158,7 +1158,115 @@ spec:
           properties:
             spec:
               type: object
+              # The rule bodies stay open (they are a flattened map of check
+              # fields) but the context references are validated up front, so an
+              # invalid one is rejected by the API server on apply instead of
+              # failing later on the generated probe Job.
               x-kubernetes-preserve-unknown-fields: true
+              properties:
+                context:
+                  description: >-
+                    Context data sources. Each entry is mounted as a directory
+                    (ConfigMap or Secret), or inlined, under its name.
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        description: >-
+                          Name of the context, referenced from rules as
+                          <name>.<key>. A ConfigMap- or Secret-backed context
+                          uses it as a volume name, so it must then be a valid
+                          DNS-1123 label.
+                        type: string
+                        minLength: 1
+                        maxLength: 63
+                      configMap:
+                        description: Data from all keys (or the selected items) of a ConfigMap.
+                        type: object
+                        properties:
+                          name:
+                            description: Name of the ConfigMap.
+                            type: string
+                            minLength: 1
+                          items:
+                            description: Restrict which keys are projected, and to which path.
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                key:
+                                  type: string
+                                  minLength: 1
+                                path:
+                                  description: Relative path of the file, never absolute.
+                                  type: string
+                                  minLength: 1
+                                  pattern: '^[^/].*$'
+                                mode:
+                                  type: integer
+                              required:
+                                - key
+                                - path
+                          optional:
+                            type: boolean
+                          defaultMode:
+                            type: integer
+                        required:
+                          - name
+                      secret:
+                        description: Data from all keys (or the selected items) of a Secret.
+                        type: object
+                        properties:
+                          name:
+                            description: Name of the Secret.
+                            type: string
+                            minLength: 1
+                          items:
+                            description: Restrict which keys are projected, and to which path.
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                key:
+                                  type: string
+                                  minLength: 1
+                                path:
+                                  description: Relative path of the file, never absolute.
+                                  type: string
+                                  minLength: 1
+                                  pattern: '^[^/].*$'
+                                mode:
+                                  type: integer
+                              required:
+                                - key
+                                - path
+                          optional:
+                            type: boolean
+                          defaultMode:
+                            type: integer
+                        required:
+                          - name
+                      inline:
+                        description: Literal data, evaluated as a CEL template.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                    required:
+                      - name
+                    # Exactly one source: the mounted directory path is derived
+                    # from the context name, so two sources would collide.
+                    oneOf:
+                      - required: [configMap]
+                      - required: [secret]
+                      - required: [inline]
+                    # A ConfigMap or Secret context is mounted at /mnt/<name>
+                    # and named after it, so the name must be a DNS-1123 label.
+                    # Inline contexts are not mounted, so they keep any name.
+                    anyOf:
+                      - required: [inline]
+                      - properties:
+                          name:
+                            pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true
