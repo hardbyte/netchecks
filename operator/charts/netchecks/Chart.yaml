@@ -25,6 +25,10 @@ annotations:
   artifacthub.io/changes: |
     - kind: security
       description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
+    - kind: added
+      description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get on those kinds."
+    - kind: added
+      description: "control on expected: fail rules requires evidence from another NetworkAssertion that the blocked destination is up."
     - kind: changed
       description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
     - kind: fixed

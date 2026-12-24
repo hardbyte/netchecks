@@ -26,6 +26,11 @@ rules:
     resources: [jobs, cronjobs]
     verbs: [create, list, get, update, patch, delete, watch]
 
+  # Workloads: read the pod template that spec.workloadRef refers to
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets]
+    verbs: [get]
+
   # ConfigMaps: store probe configuration
   - apiGroups: [""]
     resources: [configmaps]

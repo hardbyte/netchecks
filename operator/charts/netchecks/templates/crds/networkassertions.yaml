@@ -47,6 +47,22 @@ spec:
             spec:
               type: object
               x-kubernetes-preserve-unknown-fields: true
+              properties:
+                workloadRef:
+                  type: object
+                  description: >-
+                    Workload in the same namespace that the probe pod stands in for. The probe gets
+                    the labels, service account and other settings of its pods that affect networking.
+                  required: [kind, name]
+                  # Unknown fields are kept so that the operator can reject them
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    kind:
+                      type: string
+                      enum: [Deployment, StatefulSet, DaemonSet]
+                    name:
+                      type: string
+                      minLength: 1
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true
