@@ -118,7 +118,7 @@ def tcp_rule(port):
         ("data['status_code'] == 200", "missing key 'status_code'"),
         ("data.status_code == 200", "missing key 'status_code'"),
         ("datta.x == 1", "undefined variable or function, or a function call failed"),
-        ("contians(data.body, 'x')", "undefined variable or function, or a function call failed"),
+        ("containz(data.body, 'x')", "undefined variable or function, or a function call failed"),
         ("data.body > 100", "an operator doesn't support these operand types"),
         ("data['status-code'].contains('2')", "undefined variable or function, or a function call failed"),
         ("parse_json(data.body).x[3] == 1", "an operator doesn't support these operand types"),
@@ -174,10 +174,10 @@ def test_short_circuited_error_is_not_an_error(server):
 
 
 def test_tcp_rule_error(server, closed_port):
-    pattern = "data.conected == true"
+    pattern = "data.is_connected == true"
     result = run_rule(pattern, expected="fail", **tcp_rule(server.server_port))
     assert result["status"] == "error"
-    assert "'conected'" in result["message"]
+    assert "'is_connected'" in result["message"]
     assert run_rule(pattern, expected="fail", **tcp_rule(closed_port))["status"] == "pass"
 
 
