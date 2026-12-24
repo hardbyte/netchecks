@@ -81,10 +81,14 @@ Add a network policy that blocks egress to the internet, and the rule passes on 
 
 {% callout title="Test the pod you care about" %}
 Network policies select pods by label. To test the policy on a real workload, give the probe pod
-the labels your policies select on and the same service account. Don't copy `app.kubernetes.io/name`,
-`app.kubernetes.io/instance` or `app.kubernetes.io/component`: the operator uses them to find its probes, and no
-report is written if they change. See [Configuring probe pods](/docs/probe-pods).
+the labels your policies select on and the same service account. See
+[Configuring probe pods](/docs/probe-pods).
 {% /callout %}
+
+{% unreleased %}
+Don't copy `app.kubernetes.io/name`, `app.kubernetes.io/instance` or `app.kubernetes.io/component`: the operator
+uses them to find its probes, and no report is written if they change.
+{% /unreleased %}
 
 ## Clean up
 

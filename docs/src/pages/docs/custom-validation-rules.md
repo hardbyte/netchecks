@@ -293,11 +293,35 @@ A `pass` becomes an `error`, with a message that says why, unless the control:
 - ran with the current spec of its assertion.
 
 A `fail` stays a `fail`. While a control isn't satisfied, the operator checks it again about every minute, so
-it doesn't matter which assertion runs first. If both are scheduled, `maxAgeSeconds` should be longer than the
-control's interval.
+it doesn't matter which assertion runs first. If the control fails later, but still within `maxAgeSeconds` of a
+result that it backed up, that result becomes an `error` too.
 
-Hosts are compared as they are written, so use the same name in both rules. Across namespaces, include the
-Service's namespace, as in `db.shop.svc`.
+### Scheduling a control
+
+Give the control a schedule if the blocked rule has one, and make `maxAgeSeconds` longer than the control's interval.
+A control without a schedule only runs once, so scheduled results become an `error` once it is older than
+`maxAgeSeconds`.
+
+Editing any part of the control's `spec` invalidates its results until it has run again. New blocked results are an
+`error` in the meantime, which can take a full interval if the control is scheduled.
+
+### Using the same destination
+
+Hosts are compared as they are written, so use the same one in both rules. It must also mean the same thing in both
+probe pods:
+
+- If the control is in another namespace, use an IP address or a full name, such as `db.shop.svc` or
+  `db.shop.svc.cluster.local`. Short names such as `db` or `db-0.db` are looked up in the pod's own namespace first.
+  End an external name that has only one dot with another one, as in `example.com.`
+- A name can't be used if it's in the `hostAliases` of either pod, or if the pods have a different `dnsPolicy` or
+  `dnsConfig`. These are copied from the workload in `workloadRef`. Use an IP address instead.
+- Loopback addresses are never accepted.
+
+{% callout title="Service meshes" type="warning" %}
+A sidecar can accept a TCP connection itself before it connects to the destination. A `tcp` control then passes even if
+the destination is down. Use an `http` rule for the control if the destination speaks HTTP, and check the response with
+a [validation pattern](#writing-custom-rules) that the mesh's own error page doesn't match.
+{% /callout %}
 
 The `control` property of the result in the `PolicyReport` records which control was used, its result and when
 it ran.

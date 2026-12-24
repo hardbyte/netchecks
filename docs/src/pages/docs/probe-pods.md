@@ -49,8 +49,8 @@ the workload as it was when the assertion was created or last edited.
 
 If the workload doesn't exist, no probe runs and the assertion's status has the reason `WorkloadNotFound`.
 Workloads that use the host's network aren't supported, because a probe pod would be treated differently. Their
-status reason is `UnsupportedWorkload`. The `PolicyReport` of an earlier run is kept in both cases, so check the
-timestamps of its results.
+status reason is `UnsupportedWorkload`. In both cases, every rule in the `PolicyReport` of an earlier run becomes an
+`error`.
 
 The probe is still a separate pod. It doesn't show what happens inside your containers, such as an application's
 proxy settings, or on nodes other than the one it runs on. Netchecks doesn't use an ephemeral container in the
@@ -86,8 +86,8 @@ There is no `netchecks.io/assertion` label. For a scheduled assertion, don't rep
 
 If you don't use `workloadRef`, copy every label that a network policy could select on. That often includes
 `app.kubernetes.io/name` and `app.kubernetes.io/instance`, which Helm charts set on their pods. Netchecks sets
-those labels on probe pods too, but the values from your workload or template replace them. To find the probe pods of an assertion, use the
-`netchecks.io/assertion` label, which can't be replaced:
+those labels on probe pods too, but the values from your workload or template replace them. To find the probe pods
+of an assertion, use the `netchecks.io/assertion` label, which can't be replaced:
 
 ```shell
 kubectl get pods -l netchecks.io/assertion=<network-assertion>
@@ -106,20 +106,29 @@ them out of their endpoints. The exception is a Service with `publishNotReadyAdd
 
 ### Other selectors
 
-These also see a probe pod that has your workload's labels:
+{% unreleased %}
+Finished probe pods keep their labels, so the first two effects last until the probe's Job is deleted. The chart
+doesn't set default requests either.
+{% /unreleased %}
+
+These also see a probe pod that has your workload's labels, for as long as the probe's Job is running:
 
 - **PodDisruptionBudget.** Kubernetes can't work out the expected number of pods if some of them belong to a
-  Job, so a budget with `maxUnavailable` or a percentage can stop allowing evictions while the pod exists.
+  Job, so a budget with `maxUnavailable` or a percentage doesn't allow evictions, for example to drain a node.
   A `minAvailable` with a whole number still works.
 - **HorizontalPodAutoscaler.** Probe pods are counted when it averages metrics over the selected pods, which
-  can make it scale more cautiously.
+  can make it scale more cautiously. It stops scaling if one of the pods has no resource request for a metric
+  that it uses, so keep the CPU and memory requests in `probeConfig.resources`.
 - **Pod anti-affinity.** If your workload must not share a node with pods that have its labels, a probe
   can't be scheduled on a node that already runs a replica, and a replica can't be scheduled next to a
   running probe. Kubernetes applies the rule of the running replicas even though `workloadRef` doesn't
   copy it, so the probe stays pending if every eligible node has a replica.
 
-If one of these is a problem, use a different value for a label that the selector needs but your network
-policies don't.
+Once the Job has completed or failed, the operator gives its pods the default labels of a probe again. A Job takes
+at most `probeConfig.activeDeadlineSeconds`, including retries.
+
+If the effect during a run is a problem too, use a different value for a label that the selector needs but your
+network policies don't.
 
 ## Security context
 
@@ -135,6 +144,15 @@ a non-root user with a read-only filesystem and no capabilities. To change this 
 Probes run as user 1000, so a Secret or ConfigMap that you mount with a `defaultMode` such as `0400` isn't
 readable. Leave `defaultMode` out, or set `probeConfig.podSecurityContext.fsGroup`.
 
+### Who can create a NetworkAssertion
+
+Creating a `NetworkAssertion` is roughly equivalent to creating a pod in that namespace. Its author can use any
+service account, Secret and ConfigMap of the namespace, and send their contents to a destination of their choice.
+Only give this permission to people who may also create pods there.
+
+Kubernetes mounts the token of the service account in the probe pod, as it does for other pods. Rules and
+[contexts](/docs/external-data) can't read that token.
+
 ## Settings for all probes
 
 {% unreleased %}
@@ -145,6 +163,20 @@ The Helm chart also applies `probeConfig.podAnnotations`, `nodeSelector`, `toler
 `imagePullSecrets` and `resources` to every probe pod. The template of a `NetworkAssertion` adds to the
 annotations and replaces the other settings that it supports. Image pull secrets must exist in the
 namespace of each `NetworkAssertion`.
+
+These settings control the timing of all probes:
+
+| Helm value | Description | Default |
+| --- | --- | --- |
+| `probeConfig.startDelaySeconds` | How long a probe waits before its first check | `5` |
+| `probeConfig.activeDeadlineSeconds` | How long a run can take, including retries | `900` |
+
+Network plugins often start a pod a moment before they apply its network policies. A check in between can reach a
+destination that is blocked for every other pod with the same labels. Increase the delay if results differ between
+runs, for example on a busy cluster.
+
+A run that reaches the deadline is stopped, for example because its pod can't be scheduled or its image can't be
+pulled. Every rule is then reported as `error`. A scheduled run is skipped while the previous one is still running.
 
 ## Names
 
@@ -193,8 +225,8 @@ spec:
 ```
 
 The [RuntimeClass](https://kubernetes.io/docs/concepts/containers/runtime-class/) must already exist in
-the cluster. If it doesn't, Kubernetes rejects the probe pod and no new result is written, so a
-`PolicyReport` from an earlier run stays as it was. Check for `FailedCreate` events on the probe's Job.
+the cluster. If it doesn't, Kubernetes rejects the probe pod, and the rules become an `error` when the run reaches
+its [deadline](#settings-for-all-probes). Check for `FailedCreate` events on the probe's Job.
 
 If the sandbox nodes are tainted, add the toleration to the RuntimeClass under `scheduling.tolerations`.
 Kubernetes applies it to every pod that uses the class.
