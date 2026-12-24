@@ -199,8 +199,8 @@ records an `outcome`, which decides the result when the rule has no custom `vali
 
 If the namespace also blocks DNS, use an IP address so that the check tests the connection itself.
 
-A service that is down looks the same as one that is blocked. Pair the rule with an
-`expected: pass` rule for the same destination from somewhere that should have access.
+A service that is down looks the same as one that is blocked. Add a [control](#proving-that-a-blocked-destination-is-up)
+to tell them apart.
 
 `expected: fail` is the simplest way to assert that access is blocked. A pattern such as `data.connected == false` with
 `expected: pass` is also true when the hostname doesn't resolve. If the check is inconclusive, an `http` or `tcp` rule
@@ -228,6 +228,119 @@ assert that response directly:
 
 `dns` and `postgres` rules don't report an outcome. For those, `expected: fail` passes whenever the
 validation rule is false.
+
+## Proving that a blocked destination is up
+
+{% unreleased %}
+`control` is ignored. Compare the results of the two assertions yourself.
+{% /unreleased %}
+
+A `control` ties an `expected: fail` rule to a rule of another `NetworkAssertion` that checks the same
+destination from somewhere that has access. The blocked result only counts if the control passed at about the
+same time:
+
+```yaml
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: storefront-egress
+  namespace: shop
+spec:
+  schedule: "*/15 * * * *"
+  workloadRef:
+    kind: Deployment
+    name: storefront
+  rules:
+    - name: database-blocked
+      type: tcp
+      host: db.shop.svc
+      port: 5432
+      expected: fail
+      control:
+        assertion: database-is-up
+        rule: database
+---
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: database-is-up
+  namespace: shop
+spec:
+  schedule: "*/15 * * * *"
+  workloadRef:
+    kind: Deployment
+    name: orders
+  rules:
+    - name: database
+      type: tcp
+      host: db.shop.svc
+      port: 5432
+      expected: pass
+```
+
+| Field | Description | Default |
+| --- | --- | --- |
+| `assertion` | Name of the other `NetworkAssertion` | (required) |
+| `rule` | Name of its rule | (required) |
+| `namespace` | Its namespace | The same namespace |
+| `maxAgeSeconds` | How far apart the two results can be | `3600` |
+
+A `pass` becomes an `error`, with a message that says why, unless the control:
+
+- is a `tcp` or `http` rule without `expected: fail`, for the same host and port. A `tcp` rule and an `http` rule
+  can control each other;
+- passed, and reached the destination, within `maxAgeSeconds` before or after this result;
+- ran with the current spec of its assertion.
+
+A `fail` stays a `fail`. While a control isn't satisfied, the operator checks it again about every minute, so
+it doesn't matter which assertion runs first. If the control fails later, but still within `maxAgeSeconds` of a
+result that it backed up, that result becomes an `error` too. Only the latest result of a control is kept, so a failure
+isn't noticed if the control has recovered before the operator checks it again.
+
+### Scheduling a control
+
+Give the control a schedule if the blocked rule has one, and make `maxAgeSeconds` longer than the control's interval.
+A control without a schedule only runs once, so scheduled results become an `error` once it is older than
+`maxAgeSeconds`.
+
+Editing any part of the control's `spec` invalidates its results until it has run again. New blocked results are an
+`error` in the meantime, which can take a full interval if the control is scheduled.
+
+### Using the same destination
+
+Hosts are compared as they are written, so use the same one in both rules. It must also mean the same thing in both
+probe pods:
+
+- If the control is in another namespace, use an IP address or a full name, such as `db.shop.svc` or
+  `db.shop.svc.cluster.local`. Short names such as `db` or `db-0.db` are looked up in the pod's own namespace first.
+  End an external name that has only one dot with another one, as in `example.com.`
+- A name can't be used if it's in the `hostAliases` of either pod, or if the pods have a different `dnsPolicy` or
+  `dnsConfig`. These are copied from the workload in `workloadRef`. Use an IP address instead.
+- Loopback addresses are never accepted.
+
+{% callout title="Service meshes" type="warning" %}
+A sidecar can accept a TCP connection itself before it connects to the destination. A `tcp` control then passes even if
+the destination is down. Use an `http` rule for the control if the destination speaks HTTP, and check the response with
+a [validation pattern](#writing-custom-rules) that the mesh's own error page doesn't match.
+{% /callout %}
+
+The `control` property of the result in the `PolicyReport` records which control was used, its result and when
+it ran.
+
+### Controls in another namespace
+
+A control reveals whether a check in its namespace passed. An assertion therefore has to list the namespaces that
+may refer to it, or `*` for all of them:
+
+```yaml
+metadata:
+  name: database-is-up
+  namespace: data
+  annotations:
+    netchecks.io/allow-control-from: "shop, checkout"
+```
+
+This is unrelated to the [compliance controls](compliance-annotations) in the `netchecks.io/controls` annotation.
 
 ## Links
 

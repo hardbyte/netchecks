@@ -82,6 +82,14 @@ def run(
     # ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
     disable_redaction: bool = typer.Option(False, "--disable-redaction", is_flag=True),
+    start_delay: int = typer.Option(
+        0,
+        "--start-delay",
+        envvar="NETCHECK_START_DELAY",
+        min=0,
+        metavar="SECONDS",
+        help="Wait before the first check, so that network policies can take effect on a new pod",
+    ),
     exit_code: bool = typer.Option(
         False,
         "--exit-code",
@@ -98,7 +106,7 @@ def run(
 
     # TODO: Validate the config format once stable
     try:
-        overall_results = run_from_config(data, err_console, verbose, disable_redaction)
+        overall_results = run_from_config(data, err_console, verbose, disable_redaction, start_delay)
     except NetcheckConfigError as e:
         exit_for_config_error(e)
 
