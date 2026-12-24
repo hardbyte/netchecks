@@ -20,6 +20,7 @@ Test results include `spec` (test configuration), `data` (results), and `status`
 - **Entry point**: `operator/src/main.rs` - Tokio-based async main with Controller setup
 - **CRD types**: `operator/src/crd.rs` - NetworkAssertion CRD definition using kube-rs `CustomResource` derive
 - **Reconciler**: `operator/src/reconciler.rs` - Core reconciliation logic: ConfigMap creation, Job/CronJob management, PolicyReport updates
+- **Ownership**: `operator/src/ownership.rs` - All writes to objects that share the assertion's name; only touches objects whose controller owner reference is the assertion
 - **Configuration**: `operator/src/context.rs` - `OperatorConfig` loaded from env vars (PROBE_IMAGE_REPOSITORY, PROBE_IMAGE_TAG, etc.)
 - **Observability**: `operator/src/observability.rs` - Health endpoints (/livez, /readyz) and optional OTLP metrics
 - **Flow**:

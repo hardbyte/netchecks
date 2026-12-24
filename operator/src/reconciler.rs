@@ -10,13 +10,11 @@ use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::{CronJob, CronJobSpec, Job, JobSpec, JobTemplateSpec};
 use k8s_openapi::api::core::v1::{
-    ConfigMap, ConfigMapVolumeSource, Container, Pod, PodSpec, PodTemplateSpec, SecretVolumeSource,
-    Volume, VolumeMount,
+    ConfigMap, ConfigMapVolumeSource, Container, Pod, PodReadinessGate, PodSpec, PodTemplateSpec,
+    SecretVolumeSource, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{
-    Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
-};
+use kube::api::{Api, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams};
 use kube::discovery::ApiResource;
 use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
@@ -24,6 +22,27 @@ use tracing::info;
 
 use crate::context::{DiscoveryError, OperatorConfig, OperatorContext};
 use crate::crd::{common_labels, ContextSpec, NetworkAssertion, Rule, StatusCondition};
+use crate::ownership::{
+    apply_owned, create_owned, delete_owned, get_owned, is_controlled_by, jobs_controlled_by,
+    pods_controlled_by,
+};
+
+/// Generation of the NetworkAssertion that a Job, or the PolicyReport made from
+/// its results, was created for.
+pub const SPEC_GENERATION_ANNOTATION: &str = "netchecks.io/spec-generation";
+
+/// Label with the assertion's name on probe pods and the Jobs of a CronJob.
+///
+/// The `app.kubernetes.io` labels of a pod can be overridden, since policies
+/// often select on them, but this one can't.
+pub const ASSERTION_LABEL: &str = "netchecks.io/assertion";
+
+/// Readiness gate that keeps probe pods out of Service endpoints.
+///
+/// Probes are given the labels of the workload they stand in for, so that
+/// workload's Services select them too. Nothing ever sets this condition, so
+/// the pod never becomes Ready. Job completion only depends on the pod's phase.
+const NEVER_READY_GATE: &str = "netchecks.io/accepts-traffic";
 
 /// Errors that can occur during reconciliation.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +61,12 @@ pub enum ReconcileError {
 
     #[error("missing namespace on NetworkAssertion")]
     MissingNamespace,
+
+    #[error(
+        "a {kind} named \"{name}\" already exists and does not belong to this NetworkAssertion, so \
+         nothing was changed. Rename the NetworkAssertion, or delete the {kind} if it isn't needed"
+    )]
+    NameConflict { kind: &'static str, name: String },
 
     #[error("cannot write PolicyReport: {0}")]
     PolicyReportDiscovery(#[from] DiscoveryError),
@@ -113,27 +138,52 @@ async fn reconcile_inner(
         ));
     }
 
-    // Step 1: Ensure ConfigMap with probe rules config
-    ensure_config_map(&ctx.kube_client, &resource, &namespace).await?;
-
-    // Step 2: Ensure Job or CronJob
-    if let Some(schedule) = &resource.spec.schedule {
-        ensure_cron_job(
-            &ctx.kube_client,
-            &resource,
-            &namespace,
-            schedule,
-            &ctx.config,
-        )
-        .await?;
-    } else {
-        ensure_job(&ctx.kube_client, &resource, &namespace, &ctx.config).await?;
-        // Clean up any stale CronJob left from a previous scheduled config
-        delete_stale_cronjob(&ctx.kube_client, &name, &namespace).await?;
+    if let Err(err) = validate_name(&resource) {
+        guard.record_result("error", "InvalidSpec");
+        return Err(err);
     }
 
-    // Step 3: Process completed probe pods
-    let probe = process_finished_jobs(&ctx, &resource, &namespace).await?;
+    let uid = resource
+        .uid()
+        .ok_or_else(|| ReconcileError::InvalidSpec("NetworkAssertion has no UID".into()))?;
+
+    // Step 1: Build the probe and look up everything that shares the assertion's
+    // name, so that an invalid spec or a name conflict is found before anything
+    // is written.
+    let probe_job_spec = build_job_spec(&resource, &ctx.config)?;
+    let existing = ExistingObjects::load(&ctx, &resource, &namespace, &uid).await?;
+
+    // Step 2: Ensure ConfigMap with probe rules config. This precedes the Job and
+    // CronJob, so a Job is never annotated with a newer generation than its rules.
+    ensure_config_map(
+        &ctx.kube_client,
+        &resource,
+        &namespace,
+        existing.config_map.as_ref(),
+    )
+    .await?;
+
+    // Step 3: Ensure Job or CronJob
+    let mut job_owners = vec![uid.clone()];
+    if let Some(schedule) = &resource.spec.schedule {
+        let cron_job = build_cron_job(&resource, probe_job_spec, schedule)?;
+        let cron_job = ensure_cron_job(
+            &ctx.kube_client,
+            &namespace,
+            cron_job,
+            existing.cron_job.as_ref(),
+        )
+        .await?;
+        job_owners.extend(cron_job.uid());
+    } else {
+        let job = build_job(&resource, probe_job_spec)?;
+        ensure_job(&ctx.kube_client, &namespace, &job, existing.job.as_ref()).await?;
+        // Clean up any stale CronJob left from a previous scheduled config
+        delete_stale_cronjob(&ctx.kube_client, &name, &namespace, &uid).await?;
+    }
+
+    // Step 4: Process completed probe pods
+    let probe = process_finished_jobs(&ctx, &resource, &namespace, &uid, &job_owners).await?;
 
     guard.record_result("success", "Reconciled");
 
@@ -158,6 +208,70 @@ async fn reconcile_inner(
     })
 }
 
+/// Reject names that Kubernetes doesn't accept for the assertion's Job or CronJob.
+///
+/// A Job's name is a label value on its pods, and a CronJob appends a suffix to
+/// its own name for each Job.
+fn validate_name(na: &NetworkAssertion) -> Result<(), ReconcileError> {
+    let (limit, what) = match na.spec.schedule {
+        Some(_) => (52, "a scheduled NetworkAssertion"),
+        None => (63, "a NetworkAssertion"),
+    };
+    let length = na.name_any().len();
+    if length > limit {
+        return Err(ReconcileError::InvalidSpec(format!(
+            "the name of {what} can have at most {limit} characters, but this one has {length}"
+        )));
+    }
+    Ok(())
+}
+
+/// Objects of an assertion that already exist.
+struct ExistingObjects {
+    config_map: Option<ConfigMap>,
+    /// Only looked up for one-time assertions.
+    job: Option<Job>,
+    /// Only looked up for scheduled assertions.
+    cron_job: Option<CronJob>,
+}
+
+impl ExistingObjects {
+    /// Fetch the objects, failing if any of their names is taken by something else.
+    async fn load(
+        ctx: &OperatorContext,
+        na: &NetworkAssertion,
+        namespace: &str,
+        uid: &str,
+    ) -> Result<Self, ReconcileError> {
+        let client = &ctx.kube_client;
+        let name = na.name_any();
+
+        let config_maps: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+        let config_map = get_owned(&config_maps, "ConfigMap", &name, uid).await?;
+
+        let (job, cron_job) = if na.spec.schedule.is_some() {
+            let cron_jobs: Api<CronJob> = Api::namespaced(client.clone(), namespace);
+            (None, get_owned(&cron_jobs, "CronJob", &name, uid).await?)
+        } else {
+            let jobs: Api<Job> = Api::namespaced(client.clone(), namespace);
+            (get_owned(&jobs, "Job", &name, uid).await?, None)
+        };
+
+        // A missing PolicyReport API is reported when there are results to write.
+        if let Ok(resource) = ctx.policy_report_resource().await {
+            let reports: Api<DynamicObject> =
+                Api::namespaced_with(client.clone(), namespace, resource);
+            get_owned(&reports, "PolicyReport", &name, uid).await?;
+        }
+
+        Ok(Self {
+            config_map,
+            job,
+            cron_job,
+        })
+    }
+}
+
 /// Error policy: determines requeue delay after reconciliation failure.
 pub fn error_policy(
     _resource: Arc<NetworkAssertion>,
@@ -168,6 +282,9 @@ pub fn error_policy(
     match error {
         ReconcileError::InvalidSpec(_) => Action::requeue(Duration::from_secs(300)),
         ReconcileError::ResultParse(_) => Action::requeue(Duration::from_secs(60)),
+        // Often the objects of a deleted assertion with the same name, which
+        // are garbage collected shortly after.
+        ReconcileError::NameConflict { .. } => Action::requeue(Duration::from_secs(15)),
         // Usually a missing/foreign CRD; give an operator time to install it.
         ReconcileError::PolicyReportDiscovery(_) => Action::requeue(Duration::from_secs(60)),
         _ => Action::requeue(Duration::from_secs(30)),
@@ -302,6 +419,7 @@ async fn update_status_error(
     let reason = match error {
         ReconcileError::InvalidSpec(_) => "InvalidSpec",
         ReconcileError::ResultParse(_) => "ResultParseError",
+        ReconcileError::NameConflict { .. } => "NameConflict",
         ReconcileError::PolicyReportDiscovery(_) => "PolicyReportApiUnavailable",
         _ => "ReconcileError",
     };
@@ -337,6 +455,7 @@ async fn ensure_config_map(
     client: &Client,
     na: &NetworkAssertion,
     namespace: &str,
+    existing: Option<&ConfigMap>,
 ) -> Result<(), ReconcileError> {
     let name = na.name_any();
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
@@ -361,13 +480,7 @@ async fn ensure_config_map(
         ..Default::default()
     };
 
-    cm_api
-        .patch(
-            &name,
-            &PatchParams::apply("netchecks-operator").force(),
-            &Patch::Apply(config_map),
-        )
-        .await?;
+    apply_owned(&cm_api, "ConfigMap", config_map, existing).await?;
 
     tracing::debug!(name, namespace, "ensured ConfigMap");
     Ok(())
@@ -444,101 +557,102 @@ fn transform_context_for_config(context: &ContextSpec) -> serde_json::Value {
 /// If the spec generation changed, the old Job is deleted and a new one created.
 async fn ensure_job(
     client: &Client,
-    na: &NetworkAssertion,
     namespace: &str,
-    config: &OperatorConfig,
+    job: &Job,
+    existing: Option<&Job>,
 ) -> Result<(), ReconcileError> {
-    let name = na.name_any();
-    let generation = na.metadata.generation.unwrap_or(0).to_string();
+    let name = job.name_any();
     let jobs_api: Api<Job> = Api::namespaced(client.clone(), namespace);
 
-    match jobs_api.get(&name).await {
-        Ok(existing) => {
-            let existing_gen = existing
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get("netchecks.io/spec-generation"))
-                .cloned()
-                .unwrap_or_default();
+    let Some(existing) = existing else {
+        create_owned(&jobs_api, "Job", job).await?;
+        tracing::info!(name, namespace, "created Job");
+        return Ok(());
+    };
 
-            if existing_gen == generation {
-                tracing::debug!(name, namespace, "Job already current");
-                return Ok(());
-            }
-
-            // Spec changed, delete old job
-            tracing::info!(name, namespace, "spec changed, recreating Job");
-            let _ = jobs_api.delete(&name, &DeleteParams::default()).await;
-        }
-        Err(kube::Error::Api(err)) if err.code == 404 => {
-            // No job exists, will create
-        }
-        Err(err) => return Err(err.into()),
+    if spec_generation(&existing.metadata) == spec_generation(&job.metadata) {
+        tracing::debug!(name, namespace, "Job already current");
+        return Ok(());
     }
 
-    let job = build_job(na, config)?;
-    jobs_api.create(&PostParams::default(), &job).await?;
-
-    tracing::info!(name, namespace, "created Job");
-    Ok(())
+    tracing::info!(name, namespace, "spec changed, recreating Job");
+    delete_owned(&jobs_api, existing).await?;
+    match create_owned(&jobs_api, "Job", job).await {
+        // A finalizer can keep the old Job around for a while. Its removal
+        // triggers the reconcile that creates the new one.
+        Err(ReconcileError::NameConflict { .. }) => {
+            tracing::info!(
+                name,
+                namespace,
+                "waiting for the previous Job to be deleted"
+            );
+            Ok(())
+        }
+        result => result.map(|_| ()),
+    }
 }
 
 /// Ensure a CronJob exists for this scheduled assertion.
 async fn ensure_cron_job(
     client: &Client,
-    na: &NetworkAssertion,
     namespace: &str,
-    schedule: &str,
-    config: &OperatorConfig,
-) -> Result<(), ReconcileError> {
-    let name = na.name_any();
+    cron_job: CronJob,
+    existing: Option<&CronJob>,
+) -> Result<CronJob, ReconcileError> {
     let cronjobs_api: Api<CronJob> = Api::namespaced(client.clone(), namespace);
+    let applied = apply_owned(&cronjobs_api, "CronJob", cron_job, existing).await?;
 
-    let cron_job = build_cron_job(na, config, schedule)?;
-
-    cronjobs_api
-        .patch(
-            &name,
-            &PatchParams::apply("netchecks-operator").force(),
-            &Patch::Apply(cron_job),
-        )
-        .await?;
-
+    let (name, schedule) = (applied.name_any(), &applied.spec.schedule);
     tracing::info!(name, namespace, schedule, "ensured CronJob");
-    Ok(())
+    Ok(applied)
 }
 
 /// Delete any stale CronJob left when a scheduled assertion becomes one-shot.
+///
+/// A CronJob that belongs to something else doesn't conflict with a one-time
+/// assertion, so it is left alone.
 async fn delete_stale_cronjob(
     client: &Client,
     name: &str,
     namespace: &str,
+    uid: &str,
 ) -> Result<(), ReconcileError> {
     let cronjobs_api: Api<CronJob> = Api::namespaced(client.clone(), namespace);
 
-    match cronjobs_api.get(name).await {
-        Ok(_) => {
+    match cronjobs_api.get_opt(name).await? {
+        Some(cron_job) if is_controlled_by(&cron_job.metadata, uid) => {
             tracing::info!(name, namespace, "deleting stale CronJob (schedule removed)");
-            cronjobs_api.delete(name, &DeleteParams::default()).await?;
+            delete_owned(&cronjobs_api, &cron_job).await
         }
-        Err(kube::Error::Api(err)) if err.code == 404 => {
-            // No stale CronJob — nothing to do
-        }
-        Err(err) => return Err(err.into()),
+        _ => Ok(()),
     }
+}
 
-    Ok(())
+/// The spec generation an object was created for, if it was recorded.
+fn spec_generation(metadata: &ObjectMeta) -> Option<&str> {
+    metadata
+        .annotations
+        .as_ref()?
+        .get(SPEC_GENERATION_ANNOTATION)
+        .map(String::as_str)
+}
+
+/// Annotation recording the generation of the spec a probe Job is built from.
+fn spec_generation_annotation(na: &NetworkAssertion) -> BTreeMap<String, String> {
+    BTreeMap::from([(
+        SPEC_GENERATION_ANNOTATION.to_string(),
+        current_generation(na),
+    )])
+}
+
+fn current_generation(na: &NetworkAssertion) -> String {
+    na.metadata.generation.unwrap_or(0).to_string()
 }
 
 /// Build a one-time Job for a NetworkAssertion.
-fn build_job(na: &NetworkAssertion, config: &OperatorConfig) -> Result<Job, ReconcileError> {
+fn build_job(na: &NetworkAssertion, job_spec: JobSpec) -> Result<Job, ReconcileError> {
     let name = na.name_any();
     let labels = common_labels(&name);
-
-    let generation = na.metadata.generation.unwrap_or(0).to_string();
-    let mut annotations = BTreeMap::new();
-    annotations.insert("netchecks.io/spec-generation".to_string(), generation);
 
     let owner_ref = na
         .controller_owner_ref(&())
@@ -549,11 +663,11 @@ fn build_job(na: &NetworkAssertion, config: &OperatorConfig) -> Result<Job, Reco
             name: Some(name),
             namespace: na.namespace(),
             labels: Some(labels),
-            annotations: Some(annotations),
+            annotations: Some(spec_generation_annotation(na)),
             owner_references: Some(vec![owner_ref]),
             ..Default::default()
         },
-        spec: Some(build_job_spec(na, config)),
+        spec: Some(job_spec),
         ..Default::default()
     })
 }
@@ -561,7 +675,7 @@ fn build_job(na: &NetworkAssertion, config: &OperatorConfig) -> Result<Job, Reco
 /// Build a CronJob for a scheduled NetworkAssertion.
 fn build_cron_job(
     na: &NetworkAssertion,
-    config: &OperatorConfig,
+    job_spec: JobSpec,
     schedule: &str,
 ) -> Result<CronJob, ReconcileError> {
     let name = na.name_any();
@@ -582,8 +696,15 @@ fn build_cron_job(
         spec: CronJobSpec {
             schedule: schedule.to_string(),
             job_template: JobTemplateSpec {
-                metadata: None,
-                spec: Some(build_job_spec(na, config)),
+                // Kubernetes would otherwise copy the pod's labels, which the
+                // assertion's author can override, so the operator couldn't
+                // rely on them to find its Jobs.
+                metadata: Some(ObjectMeta {
+                    labels: Some(probe_labels(&na.name_any())),
+                    annotations: Some(spec_generation_annotation(na)),
+                    ..Default::default()
+                }),
+                spec: Some(job_spec),
             },
             ..Default::default()
         },
@@ -591,14 +712,23 @@ fn build_cron_job(
     })
 }
 
-/// Build the JobSpec (shared between Job and CronJob).
-fn build_job_spec(na: &NetworkAssertion, config: &OperatorConfig) -> JobSpec {
-    let name = na.name_any();
-    let mut probe_labels = common_labels(&name);
-    probe_labels.insert(
+/// Labels for probe pods, and for the Jobs a CronJob creates.
+fn probe_labels(name: &str) -> BTreeMap<String, String> {
+    let mut labels = common_labels(name);
+    labels.insert(
         "app.kubernetes.io/component".to_string(),
         "probe".to_string(),
     );
+    labels.insert(ASSERTION_LABEL.to_string(), name.to_string());
+    labels
+}
+
+/// Build the JobSpec (shared between Job and CronJob).
+fn build_job_spec(
+    na: &NetworkAssertion,
+    config: &OperatorConfig,
+) -> Result<JobSpec, ReconcileError> {
+    let name = na.name_any();
 
     // Build volumes and volume mounts
     let mut volumes = vec![Volume {
@@ -704,39 +834,79 @@ fn build_job_spec(na: &NetworkAssertion, config: &OperatorConfig) -> JobSpec {
         command: Some(command),
         volume_mounts: Some(volume_mounts),
         resources: config.probe_resources.clone(),
+        security_context: Some(config.probe_pod.security_context.clone()),
         ..Default::default()
     };
 
     let mut pod_template = PodTemplateSpec {
         metadata: Some(ObjectMeta {
-            labels: Some(probe_labels),
+            labels: Some(probe_labels(&name)),
+            annotations: non_empty(config.probe_pod.annotations.clone(), BTreeMap::is_empty),
             ..Default::default()
         }),
         spec: Some(PodSpec {
             restart_policy: Some("Never".to_string()),
             containers: vec![container],
             volumes: Some(volumes),
+            readiness_gates: Some(vec![PodReadinessGate {
+                condition_type: NEVER_READY_GATE.to_string(),
+            }]),
+            security_context: Some(config.probe_pod.pod_security_context.clone()),
+            image_pull_secrets: non_empty(
+                config.probe_pod.image_pull_secrets.clone(),
+                Vec::is_empty,
+            ),
+            node_selector: non_empty(config.probe_pod.node_selector.clone(), BTreeMap::is_empty),
+            tolerations: non_empty(config.probe_pod.tolerations.clone(), Vec::is_empty),
+            affinity: config.probe_pod.affinity.clone(),
             ..Default::default()
         }),
     };
 
     // Apply template overrides from the NetworkAssertion spec
     if let Some(overrides) = &na.spec.template {
-        apply_template_overrides(&mut pod_template, overrides);
+        apply_template_overrides(&mut pod_template, overrides)?;
     }
+    protect_reserved_labels(&mut pod_template, &name);
 
-    JobSpec {
+    Ok(JobSpec {
         template: pod_template,
         backoff_limit: Some(4),
         ..Default::default()
-    }
+    })
+}
+
+/// `None` for an empty collection, so that the field is left out of the pod.
+fn non_empty<T>(value: T, is_empty: impl Fn(&T) -> bool) -> Option<T> {
+    Some(value).filter(|value| !is_empty(value))
+}
+
+/// Undo overrides of the labels that identify a pod as part of its Job and assertion.
+///
+/// Kubernetes sets its own labels on the pods of a Job to tell them apart. The
+/// API server rejects a Job whose template has different values for them, which
+/// for a CronJob would only show up as an event.
+fn protect_reserved_labels(pod_template: &mut PodTemplateSpec, name: &str) {
+    let metadata = pod_template
+        .metadata
+        .get_or_insert_with(ObjectMeta::default);
+    let labels = metadata.labels.get_or_insert_with(BTreeMap::new);
+    labels.retain(|key, _| {
+        key != "controller-uid" && key != "job-name" && !key.starts_with("batch.kubernetes.io/")
+    });
+    labels.insert(ASSERTION_LABEL.to_string(), name.to_string());
 }
 
 /// Apply user-provided template overrides to the pod template.
 ///
 /// Supports metadata labels/annotations and the spec fields serviceAccountName,
-/// nodeSelector and runtimeClassName. Anything else in the template is ignored.
-fn apply_template_overrides(pod_template: &mut PodTemplateSpec, overrides: &serde_json::Value) {
+/// nodeSelector, tolerations, affinity and runtimeClassName. Anything else in the
+/// template is ignored. In particular, assertion authors can't change the
+/// security context or containers, or use the host's network.
+fn apply_template_overrides(
+    pod_template: &mut PodTemplateSpec,
+    overrides: &serde_json::Value,
+) -> Result<(), ReconcileError> {
     if let Some(meta_overrides) = overrides.get("metadata") {
         let metadata = pod_template
             .metadata
@@ -792,8 +962,30 @@ fn apply_template_overrides(pod_template: &mut PodTemplateSpec, overrides: &serd
                 }
                 pod_spec.node_selector = Some(selector);
             }
+
+            if let Some(tolerations) = template_field(spec_overrides, "tolerations")? {
+                pod_spec.tolerations = Some(tolerations);
+            }
+
+            if let Some(affinity) = template_field(spec_overrides, "affinity")? {
+                pod_spec.affinity = Some(affinity);
+            }
         }
     }
+    Ok(())
+}
+
+/// Parse a field of `spec.template.spec`, or `None` if it isn't set.
+fn template_field<T: serde::de::DeserializeOwned>(
+    template_spec: &serde_json::Value,
+    field: &str,
+) -> Result<Option<T>, ReconcileError> {
+    template_spec
+        .get(field)
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|err| ReconcileError::InvalidSpec(format!("spec.template.spec.{field}: {err}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +1013,14 @@ fn latest_finished_job(jobs: &[Job]) -> Option<&Job> {
         .filter(|j| j.metadata.deletion_timestamp.is_none())
         .filter(|j| job_has_condition(j, "Complete") || job_has_condition(j, "Failed"))
         .max_by_key(|j| j.metadata.creation_timestamp.clone())
+}
+
+/// Whether a Job ran the assertion's current spec, as far as is known.
+///
+/// Jobs created by a CronJob before the generation was recorded are accepted.
+/// Their PolicyReport has no generation either.
+fn may_be_for_current_spec(job: &Job, na: &NetworkAssertion) -> bool {
+    spec_generation(&job.metadata).is_none_or(|generation| generation == current_generation(na))
 }
 
 /// The newest pod in the given phase.
@@ -926,6 +1126,8 @@ async fn process_finished_jobs(
     ctx: &OperatorContext,
     na: &NetworkAssertion,
     namespace: &str,
+    uid: &str,
+    job_owners: &[String],
 ) -> Result<ProbeState, ReconcileError> {
     let client = &ctx.kube_client;
     let observability = &ctx.observability;
@@ -939,10 +1141,14 @@ async fn process_finished_jobs(
         .list(&ListParams::default().labels(&job_selector))
         .await?
         .items;
+    let jobs = jobs_controlled_by(jobs, job_owners);
 
-    let Some(job) = latest_finished_job(&jobs) else {
+    // Results of an earlier spec say nothing about the current one.
+    let Some(job) = latest_finished_job(&jobs).filter(|job| may_be_for_current_spec(job, na))
+    else {
         let retrying = jobs
             .iter()
+            .filter(|j| may_be_for_current_spec(j, na))
             .filter(|j| j.metadata.deletion_timestamp.is_none())
             .filter(|j| j.status.as_ref().and_then(|s| s.failed).unwrap_or(0) > 0)
             .max_by_key(|j| j.metadata.creation_timestamp.clone());
@@ -951,7 +1157,8 @@ async fn process_finished_jobs(
                 let pods = pods_api
                     .list(&ListParams::default().labels(&job_pod_selector(job)))
                     .await?;
-                Some(describe_probe_failure(job, &pods.items))
+                let pods = pods_controlled_by(pods.items, job);
+                Some(describe_probe_failure(job, &pods))
             }
             None => None,
         };
@@ -962,6 +1169,7 @@ async fn process_finished_jobs(
         .list(&ListParams::default().labels(&job_pod_selector(job)))
         .await?
         .items;
+    let pods = pods_controlled_by(pods, job);
 
     if job_has_condition(job, "Failed") {
         let message = describe_probe_failure(job, &pods);
@@ -976,6 +1184,8 @@ async fn process_finished_jobs(
             &probe_results,
             na,
             namespace,
+            uid,
+            job,
             &ctx.config,
             &summary,
         )
@@ -1010,6 +1220,8 @@ async fn process_finished_jobs(
         &probe_results,
         na,
         namespace,
+        uid,
+        job,
         &ctx.config,
         &summary,
     )
@@ -1069,12 +1281,17 @@ fn record_probe_metrics(
 /// (see [`OperatorContext::policy_report_resource`]); the API version is not
 /// hardcoded because the shared `wgpolicyk8s.io` CRDs are distributed by
 /// several projects that serve different version sets.
+///
+/// `job` is the Job that produced the results.
+#[allow(clippy::too_many_arguments)]
 async fn upsert_policy_report(
     client: &Client,
     api_resource: &ApiResource,
     probe_results: &serde_json::Value,
     na: &NetworkAssertion,
     namespace: &str,
+    uid: &str,
+    job: &Job,
     config: &OperatorConfig,
     report_summary: &serde_json::Value,
 ) -> Result<(), ReconcileError> {
@@ -1098,7 +1315,7 @@ async fn upsert_policy_report(
         "netcheck".to_string(),
     );
 
-    let annotations = BTreeMap::from([
+    let mut annotations = BTreeMap::from([
         ("category".to_string(), "Network".to_string()),
         ("created-by".to_string(), "netcheck".to_string()),
         (
@@ -1106,6 +1323,12 @@ async fn upsert_policy_report(
             env!("CARGO_PKG_VERSION").to_string(),
         ),
     ]);
+    if let Some(generation) = spec_generation(&job.metadata) {
+        annotations.insert(
+            SPEC_GENERATION_ANNOTATION.to_string(),
+            generation.to_string(),
+        );
+    }
 
     let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, api_resource);
 
@@ -1125,15 +1348,9 @@ async fn upsert_policy_report(
     };
     obj.data = report_data;
 
-    // Try server-side apply first; fall back to create-or-replace
-    match api
-        .patch(
-            &assertion_name,
-            &PatchParams::apply("netchecks-operator").force(),
-            &Patch::Apply(&obj),
-        )
-        .await
-    {
+    let existing = get_owned(&api, "PolicyReport", &assertion_name, uid).await?;
+
+    match apply_owned(&api, "PolicyReport", obj.clone(), existing.as_ref()).await {
         Ok(_) => {
             tracing::info!(
                 assertion = %assertion_name,
@@ -1141,28 +1358,28 @@ async fn upsert_policy_report(
                 "upserted PolicyReport"
             );
         }
-        Err(kube::Error::Api(err)) if err.code == 422 || err.code == 500 => {
+        Err(ReconcileError::Kube(kube::Error::Api(err)))
+            if existing.is_some() && (err.code == 422 || err.code == 500) =>
+        {
             // Server-side apply may fail with 422 (field conflicts) or 500
             // (schema validation on CRDs like PolicyReport). Fall back to
-            // get-then-create-or-replace.
+            // replacing the report.
             tracing::warn!(
                 assertion = %assertion_name,
                 code = err.code,
-                "server-side apply failed, falling back to create/replace"
+                "server-side apply failed, falling back to replace"
             );
-            match api.get(&assertion_name).await {
-                Ok(existing) => {
-                    obj.metadata.resource_version = existing.metadata.resource_version.clone();
-                    api.replace(&assertion_name, &PostParams::default(), &obj)
-                        .await?;
-                }
-                Err(kube::Error::Api(err)) if err.code == 404 => {
-                    api.create(&PostParams::default(), &obj).await?;
-                }
-                Err(err) => return Err(err.into()),
+            if let Some(existing) = get_owned(&api, "PolicyReport", &assertion_name, uid).await? {
+                // The resource version makes this fail if the report is
+                // deleted, replaced or changed in the meantime.
+                obj.metadata.resource_version = existing.metadata.resource_version;
+                api.replace(&assertion_name, &PostParams::default(), &obj)
+                    .await?;
+            } else {
+                create_owned(&api, "PolicyReport", &obj).await?;
             }
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     }
 
     Ok(())
@@ -1321,6 +1538,7 @@ fn convert_iso_timestamp(iso: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::ProbePodConfig;
     use crate::crd::NetworkAssertionSpec;
 
     /// Create a test NetworkAssertion with realistic metadata (including UID).
@@ -1350,6 +1568,7 @@ mod tests {
             probe_image_tag: "test".to_string(),
             probe_image_pull_policy: "IfNotPresent".to_string(),
             probe_resources: None,
+            probe_pod: ProbePodConfig::default(),
             policy_report_max_results: 100,
         }
     }
@@ -1369,7 +1588,7 @@ mod tests {
     fn build_job_creates_valid_job_with_owner_ref() {
         let na = test_network_assertion("my-job", vec![simple_http_rule()]);
         let config = test_config();
-        let job = build_job(&na, &config).expect("should build job");
+        let job = build_job(&na, build_job_spec(&na, &config).unwrap()).expect("should build job");
 
         assert_eq!(job.metadata.name.as_deref(), Some("my-job"));
         assert_eq!(job.metadata.namespace.as_deref(), Some("default"));
@@ -1386,7 +1605,8 @@ mod tests {
     fn build_cron_job_creates_valid_cronjob() {
         let na = test_network_assertion("scheduled", vec![simple_http_rule()]);
         let config = test_config();
-        let cron = build_cron_job(&na, &config, "*/5 * * * *").expect("should build cronjob");
+        let cron = build_cron_job(&na, build_job_spec(&na, &config).unwrap(), "*/5 * * * *")
+            .expect("should build cronjob");
 
         assert_eq!(cron.metadata.name.as_deref(), Some("scheduled"));
         let spec = &cron.spec;
@@ -1395,10 +1615,142 @@ mod tests {
     }
 
     #[test]
+    fn cron_job_records_the_generation_and_its_own_labels_on_jobs() {
+        let mut na = test_network_assertion("scheduled", vec![simple_http_rule()]);
+        na.metadata.generation = Some(7);
+        na.spec.template = Some(serde_json::json!({"metadata": {"labels": {
+            "app.kubernetes.io/instance": "my-app",
+            "netchecks.io/assertion": "other",
+            "job-name": "other",
+            "batch.kubernetes.io/controller-uid": "other",
+        }}}));
+        let job_spec = build_job_spec(&na, &test_config()).unwrap();
+        let cron = build_cron_job(&na, job_spec, "@hourly").unwrap();
+
+        let job_metadata = cron.spec.job_template.metadata.unwrap();
+        let labels = job_metadata.labels.as_ref().unwrap();
+        assert_eq!(labels["app.kubernetes.io/name"], "netchecks");
+        assert_eq!(labels["app.kubernetes.io/instance"], "scheduled");
+        assert_eq!(spec_generation(&job_metadata), Some("7"));
+
+        // The pod keeps the author's labels so that policies select it.
+        let pod_template = cron.spec.job_template.spec.unwrap().template;
+        let labels = pod_template.metadata.unwrap().labels.unwrap();
+        assert_eq!(labels["app.kubernetes.io/instance"], "my-app");
+        assert_eq!(labels[ASSERTION_LABEL], "scheduled");
+        assert!(!labels.contains_key("job-name"));
+        assert!(!labels.contains_key("batch.kubernetes.io/controller-uid"));
+    }
+
+    #[test]
+    fn names_kubernetes_would_reject_are_invalid() {
+        let mut na = test_network_assertion(&"a".repeat(63), vec![simple_http_rule()]);
+        assert!(validate_name(&na).is_ok());
+        na.spec.schedule = Some("@hourly".to_string());
+        assert!(validate_name(&na).is_err());
+        na.metadata.name = Some("a".repeat(52));
+        assert!(validate_name(&na).is_ok());
+        na.spec.schedule = None;
+        na.metadata.name = Some("a".repeat(64));
+        assert!(validate_name(&na).is_err());
+    }
+
+    #[test]
+    fn results_of_an_older_spec_are_not_current() {
+        let mut na = test_network_assertion("edited", vec![simple_http_rule()]);
+        let mut job = finished_job("job", "2026-01-01T00:00:00Z", "Complete");
+        assert!(may_be_for_current_spec(&job, &na));
+        job.metadata.annotations = Some(spec_generation_annotation(&na));
+        assert!(may_be_for_current_spec(&job, &na));
+        na.metadata.generation = Some(2);
+        assert!(!may_be_for_current_spec(&job, &na));
+    }
+
+    #[test]
+    fn probe_pod_is_restricted_and_never_ready() {
+        let mut na = test_network_assertion("test", vec![simple_http_rule()]);
+        na.spec.template = Some(serde_json::json!({"spec": {
+            "securityContext": {"runAsUser": 0},
+            "hostNetwork": true,
+            "containers": [{"name": "netcheck", "securityContext": {"privileged": true}}],
+        }}));
+        let job_spec = build_job_spec(&na, &test_config()).unwrap();
+        let pod_spec = job_spec.template.spec.unwrap();
+        let defaults = ProbePodConfig::default();
+
+        assert_eq!(
+            pod_spec.security_context,
+            Some(defaults.pod_security_context)
+        );
+        assert_eq!(pod_spec.containers.len(), 1);
+        assert_eq!(
+            pod_spec.containers[0].security_context,
+            Some(defaults.security_context)
+        );
+        assert_eq!(pod_spec.host_network, None);
+        assert_eq!(
+            pod_spec.readiness_gates.unwrap()[0].condition_type,
+            NEVER_READY_GATE
+        );
+    }
+
+    #[test]
+    fn assertion_template_overrides_the_configured_pod_settings() {
+        let mut config = test_config();
+        config.probe_pod = ProbePodConfig::from_json(
+            r#"{
+                "imagePullSecrets": [{"name": "registry"}],
+                "podAnnotations": {"team": "network", "tier": "default"},
+                "nodeSelector": {"pool": "probes"},
+                "tolerations": [{"key": "probes"}],
+                "affinity": {"podAffinity": {}}
+            }"#,
+        );
+        let mut na = test_network_assertion("test", vec![simple_http_rule()]);
+        let template = build_job_spec(&na, &config).unwrap().template;
+        let pod_spec = template.spec.unwrap();
+        assert_eq!(template.metadata.unwrap().annotations.unwrap().len(), 2);
+        assert_eq!(pod_spec.image_pull_secrets.unwrap()[0].name, "registry");
+        assert_eq!(pod_spec.node_selector.unwrap()["pool"], "probes");
+        assert_eq!(
+            pod_spec.tolerations.unwrap()[0].key.as_deref(),
+            Some("probes")
+        );
+        assert!(pod_spec.affinity.unwrap().pod_affinity.is_some());
+
+        na.spec.template = Some(serde_json::json!({
+            "metadata": {"annotations": {"tier": "agents"}},
+            "spec": {
+                "tolerations": [{"key": "agents"}],
+                "affinity": {"nodeAffinity": {}},
+            },
+        }));
+        let template = build_job_spec(&na, &config).unwrap().template;
+        let annotations = template.metadata.unwrap().annotations.unwrap();
+        assert_eq!(annotations["team"], "network");
+        assert_eq!(annotations["tier"], "agents");
+        let pod_spec = template.spec.unwrap();
+        let tolerations = pod_spec.tolerations.unwrap();
+        assert_eq!(tolerations.len(), 1);
+        assert_eq!(tolerations[0].key.as_deref(), Some("agents"));
+        assert!(pod_spec.affinity.as_ref().unwrap().pod_affinity.is_none());
+        assert!(pod_spec.affinity.unwrap().node_affinity.is_some());
+    }
+
+    #[test]
+    fn malformed_template_fields_are_rejected() {
+        let mut na = test_network_assertion("test", vec![simple_http_rule()]);
+        na.spec.template = Some(serde_json::json!({"spec": {"tolerations": {"key": "a"}}}));
+        let error = build_job_spec(&na, &test_config()).unwrap_err();
+        assert!(matches!(error, ReconcileError::InvalidSpec(_)));
+        assert!(error.to_string().contains("spec.template.spec.tolerations"));
+    }
+
+    #[test]
     fn build_job_spec_mounts_config_volume() {
         let na = test_network_assertion("test", vec![simple_http_rule()]);
         let config = test_config();
-        let job_spec = build_job_spec(&na, &config);
+        let job_spec = build_job_spec(&na, &config).unwrap();
 
         let volumes = job_spec
             .template
@@ -1447,7 +1799,7 @@ mod tests {
             },
         ];
         let config = test_config();
-        let job_spec = build_job_spec(&na, &config);
+        let job_spec = build_job_spec(&na, &config).unwrap();
 
         let volumes = job_spec
             .template
@@ -1479,7 +1831,7 @@ mod tests {
         let mut na = test_network_assertion("redact-test", vec![simple_http_rule()]);
         na.spec.disable_redaction = true;
         let config = test_config();
-        let job_spec = build_job_spec(&na, &config);
+        let job_spec = build_job_spec(&na, &config).unwrap();
 
         let command = job_spec.template.spec.as_ref().unwrap().containers[0]
             .command
@@ -1498,7 +1850,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let job_spec = build_job_spec(&na, &config);
+        let job_spec = build_job_spec(&na, &config).unwrap();
 
         let container = &job_spec.template.spec.as_ref().unwrap().containers[0];
         let resources = container.resources.as_ref().expect("resources set");
@@ -1524,7 +1876,7 @@ mod tests {
     fn build_job_spec_no_resources_when_unset() {
         let na = test_network_assertion("res-test", vec![simple_http_rule()]);
         let config = test_config();
-        let job_spec = build_job_spec(&na, &config);
+        let job_spec = build_job_spec(&na, &config).unwrap();
 
         let container = &job_spec.template.spec.as_ref().unwrap().containers[0];
         assert!(container.resources.is_none());
@@ -1537,11 +1889,12 @@ mod tests {
             "spec": {"runtimeClassName": "gvisor"}
         }));
 
-        let job = build_job(&na, &test_config()).unwrap();
+        let job = build_job(&na, build_job_spec(&na, &test_config()).unwrap()).unwrap();
         let job_pod_spec = job.spec.unwrap().template.spec.unwrap();
         assert_eq!(job_pod_spec.runtime_class_name.as_deref(), Some("gvisor"));
 
-        let cron_job = build_cron_job(&na, &test_config(), "@hourly").unwrap();
+        let cron_job =
+            build_cron_job(&na, build_job_spec(&na, &test_config()).unwrap(), "@hourly").unwrap();
         let cron_job_spec = cron_job.spec.job_template.spec.unwrap();
         let cron_pod_spec = cron_job_spec.template.spec.unwrap();
         assert_eq!(cron_pod_spec.runtime_class_name.as_deref(), Some("gvisor"));
@@ -1563,7 +1916,7 @@ mod tests {
             }
         });
 
-        apply_template_overrides(&mut template, &overrides);
+        apply_template_overrides(&mut template, &overrides).unwrap();
         let node_selector = template
             .spec
             .as_ref()
@@ -1846,7 +2199,7 @@ mod tests {
             }
         });
 
-        apply_template_overrides(&mut template, &overrides);
+        apply_template_overrides(&mut template, &overrides).unwrap();
 
         let labels = template.metadata.as_ref().unwrap().labels.as_ref().unwrap();
         assert_eq!(labels["existing"], "label");
@@ -1876,7 +2229,7 @@ mod tests {
             "spec": {"serviceAccountName": "my-sa"}
         });
 
-        apply_template_overrides(&mut template, &overrides);
+        apply_template_overrides(&mut template, &overrides).unwrap();
         assert_eq!(
             template.spec.as_ref().unwrap().service_account_name,
             Some("my-sa".to_string())

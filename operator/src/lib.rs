@@ -6,4 +6,5 @@
 pub mod context;
 pub mod crd;
 pub mod observability;
+pub mod ownership;
 pub mod reconciler;
