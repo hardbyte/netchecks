@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -117,6 +118,10 @@ def test_survey_shows_which_workloads_can_reach_what(netchecks, k8s_namespace):
     matrix = wait_for_ready("survey", "False", "SourcesFailed")
     assert matrix["status"]["summary"] == {"pass": 0, "fail": 0, "warn": 2, "error": 3, "skip": 4, "unproven": 0}
     assert condition(matrix, "UndeclaredAccess") == "True"
+    # The database isn't a source
+    [complete] = [c for c in matrix["status"]["conditions"] if c["type"] == "SourcesComplete"]
+    assert complete["status"] == "False"
+    assert f"Deployment {k8s_namespace}/db" in complete["message"]
     cells = results("survey")
     assert {cell: result["result"] for cell, result in cells.items()} == {
         ("storefront", "db"): "skip",
@@ -216,6 +221,34 @@ def test_declared_access_is_verified(netchecks, k8s_namespace):
 
     kubectl("delete networkmatrix/declared --timeout=30s")
     kubectl("delete --timeout=60s -f -", [*workloads, *db])
+
+
+def test_access_that_is_allowed_late_is_not_blocked(netchecks, k8s_namespace):
+    """A network plugin can isolate a new pod before it applies the rules that allow its traffic."""
+    workload = deployment(k8s_namespace, "late")
+    db = database(k8s_namespace)
+    kubectl("apply -f -", [workload, *db])
+    kubectl(f"rollout status deployment/db -n {k8s_namespace} --timeout=60s")
+    destination = {"name": "db", "tcp": {"host": f"db.{k8s_namespace}.svc", "port": 5432}, "timeoutSeconds": 1}
+    kubectl("apply -f -", network_matrix("late", [source(k8s_namespace, "late")], [destination]))
+
+    def is_running():
+        pods = json.loads(kubectl(f"get pods -n {k8s_namespace} -l netchecks.io/matrix=late -o json"))["items"]
+        return [pod for pod in pods if pod["status"]["phase"] == "Running"]
+
+    wait_until(is_running, "the probe to start", timeout=60)
+    # The probe waits 5 seconds before the first attempt, and another 10 before the second
+    time.sleep(9)
+    policy = db[-1]
+    policy["spec"]["ingress"] = [{}]
+    kubectl("apply -f -", policy)
+
+    wait_for_ready("late", "True", "RoundComplete")
+    properties = results("late")["late", "db"]["properties"]
+    assert (properties["outcome"], properties["attempts"]) == ("reached", "2")
+
+    kubectl("delete networkmatrix/late --timeout=30s")
+    kubectl("delete --timeout=60s -f -", [workload, *db])
 
 
 def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):

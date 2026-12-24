@@ -5,7 +5,7 @@
 //! Everything else about a round is on its Jobs, so the operator can restart at any
 //! time, and results don't depend on pods staying around.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ use crate::reconciler::{
     probe_labels_for, probe_pod_template, protect_reserved_labels, read_probe_output,
     ReconcileError,
 };
-use crate::workload::copy_network_identity;
+use crate::workload::{copy_network_identity, list_workloads};
 
 /// Label with the matrix's name on its Jobs and probe pods.
 pub const MATRIX_LABEL: &str = "netchecks.io/matrix";
@@ -174,6 +174,8 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
             for condition in judge_conditions(&matrix.spec, &results, &cells) {
                 set_condition(&mut status, condition, generation, now);
             }
+            let missing = missing_workloads(ctx, &matrix.spec).await;
+            set_condition(&mut status, sources_complete(missing), generation, now);
             tracing::info!(name, ?summary, "finished a round");
             status.summary = Some(summary);
             status.current_round = None;
@@ -294,7 +296,7 @@ fn refresh_conditions(
     } else {
         ("Suspended", "No round has run for this spec.")
     };
-    for kind in ["Ready", "Verified", "UndeclaredAccess"] {
+    for kind in ["Ready", "Verified", "UndeclaredAccess", "SourcesComplete"] {
         // Keep the reason why the report of the running round can't be written.
         let is_failing = status.conditions.iter().any(|existing| {
             existing.condition_type == kind
@@ -396,6 +398,60 @@ fn verified(cells: &[Cell]) -> MatrixCondition {
         ("True", "ChecksPassed", message)
     };
     condition("Verified", status, reason, message)
+}
+
+/// Workloads in the namespaces of the sources that aren't a source, in order.
+///
+/// `unlistedSources` doesn't apply to them, and nothing else would show that.
+async fn missing_workloads(
+    ctx: &OperatorContext,
+    spec: &NetworkMatrixSpec,
+) -> Result<Vec<String>, kube::Error> {
+    let namespaces: BTreeSet<_> = spec.sources.iter().map(|s| &s.namespace).collect();
+    let mut missing = Vec::new();
+    for namespace in namespaces {
+        for workload in list_workloads(&ctx.kube_client, namespace).await? {
+            let is_source = spec
+                .sources
+                .iter()
+                .any(|source| source.namespace == *namespace && source.workload_ref == workload);
+            if !is_source {
+                missing.push(format!("{:?} {namespace}/{}", workload.kind, workload.name));
+            }
+        }
+    }
+    Ok(missing)
+}
+
+fn sources_complete(missing: Result<Vec<String>, kube::Error>) -> MatrixCondition {
+    let (status, reason, message) = match missing {
+        Err(err) => (
+            "Unknown",
+            "ListFailed",
+            format!("The workloads could not be listed: {err}"),
+        ),
+        Ok(missing) if missing.is_empty() => (
+            "True",
+            "AllListed",
+            "Every workload in the namespaces of the sources is a source.".into(),
+        ),
+        Ok(missing) => {
+            const SHOWN: usize = 10;
+            let mut names = missing[..missing.len().min(SHOWN)].join(", ");
+            if missing.len() > SHOWN {
+                names += &format!(" and {} more", missing.len() - SHOWN);
+            }
+            (
+                "False",
+                "WorkloadsMissing",
+                format!(
+                    "{} workloads in the namespaces of the sources aren't a source: {names}.",
+                    missing.len()
+                ),
+            )
+        }
+    };
+    condition("SourcesComplete", status, reason, message)
 }
 
 /// Write the status if it changed. Fails if the matrix did in the meantime.
@@ -789,6 +845,9 @@ fn report_results(spec: &NetworkMatrixSpec, cells: &[Cell]) -> Vec<serde_json::V
                 if let Some(code) = observation.status_code {
                     properties.insert("statusCode", code.to_string().into());
                 }
+                if let Some(attempts) = observation.attempts {
+                    properties.insert("attempts", attempts.to_string().into());
+                }
                 if let Some(error) = &observation.error {
                     properties.insert("error", error.clone().into());
                 }
@@ -1032,6 +1091,7 @@ mod tests {
                 ("Ready", "Unknown", "Suspended", Some(3)),
                 ("Verified", "Unknown", "Suspended", Some(3)),
                 ("UndeclaredAccess", "Unknown", "Suspended", Some(3)),
+                ("SourcesComplete", "Unknown", "Suspended", Some(3)),
             ]
         );
         assert_eq!(status.conditions[0].last_transition_time, later);
@@ -1092,6 +1152,20 @@ mod tests {
         ];
         let condition = verified(&judge(&spec, &results));
         assert_eq!(condition.reason, "ChecksInconclusive");
+    }
+
+    #[test]
+    fn workloads_that_are_not_a_source_are_named() {
+        assert_eq!(sources_complete(Ok(vec![])).status, "True");
+        let missing = (0..12).map(|i| format!("Deployment shop/{i}")).collect();
+        let condition = sources_complete(Ok(missing));
+        assert_eq!(condition.status, "False");
+        assert!(
+            condition.message.starts_with("12 workloads")
+                && condition.message.ends_with("Deployment shop/9 and 2 more."),
+            "{}",
+            condition.message
+        );
     }
 
     #[test]

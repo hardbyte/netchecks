@@ -28,7 +28,7 @@ annotations:
     - kind: changed
       description: "The NetworkAssertion CRD validates spec.rules: at least one rule is required, each with a name and a supported type, and expected must be pass, fail or a template."
     - kind: added
-      description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get on those kinds."
+      description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get and list on those kinds."
     - kind: added
       description: "NetworkMatrix (netchecks.io/v1alpha1) checks which workloads can reach which destinations, and which must not, and writes the results to a ClusterPolicyReport. Adds its CRD, and permissions for both kinds."
     - kind: added

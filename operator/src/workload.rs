@@ -3,6 +3,7 @@
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::core::v1::{Affinity, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::ListParams;
 use kube::{Api, Client};
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +65,7 @@ impl WorkloadRef {
             })?
             .unwrap_or_default();
 
-        if template.spec.as_ref().and_then(|spec| spec.host_network) == Some(true) {
+        if uses_host_network(&template) {
             return Err(ReconcileError::UnsupportedWorkload(format!(
                 "{:?} \"{}\" uses the host's network, which a probe pod doesn't, so a result would \
                  not apply to it",
@@ -73,6 +74,48 @@ impl WorkloadRef {
         }
         Ok(template)
     }
+}
+
+/// The workloads in a namespace that a probe can stand in for.
+pub async fn list_workloads(
+    client: &Client,
+    namespace: &str,
+) -> Result<Vec<WorkloadRef>, kube::Error> {
+    let params = ListParams::default();
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    let stateful_sets: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+    let daemon_sets: Api<DaemonSet> = Api::namespaced(client.clone(), namespace);
+    let (deployments, stateful_sets, daemon_sets) = tokio::try_join!(
+        deployments.list(&params),
+        stateful_sets.list(&params),
+        daemon_sets.list(&params),
+    )?;
+
+    let deployments = deployments.items.into_iter().map(|workload| {
+        let template = workload.spec.map(|spec| spec.template);
+        (WorkloadKind::Deployment, workload.metadata, template)
+    });
+    let stateful_sets = stateful_sets.items.into_iter().map(|workload| {
+        let template = workload.spec.map(|spec| spec.template);
+        (WorkloadKind::StatefulSet, workload.metadata, template)
+    });
+    let daemon_sets = daemon_sets.items.into_iter().map(|workload| {
+        let template = workload.spec.map(|spec| spec.template);
+        (WorkloadKind::DaemonSet, workload.metadata, template)
+    });
+    Ok(deployments
+        .chain(stateful_sets)
+        .chain(daemon_sets)
+        .filter(|(_, _, template)| !template.as_ref().is_some_and(uses_host_network))
+        .map(|(kind, metadata, _)| WorkloadRef {
+            kind,
+            name: metadata.name.unwrap_or_default(),
+        })
+        .collect())
+}
+
+fn uses_host_network(template: &PodTemplateSpec) -> bool {
+    template.spec.as_ref().and_then(|spec| spec.host_network) == Some(true)
 }
 
 /// Copy everything that affects how the network treats a pod.

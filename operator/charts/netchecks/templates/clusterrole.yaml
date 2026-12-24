@@ -30,10 +30,11 @@ rules:
     resources: [jobs, cronjobs]
     verbs: [create, list, get, update, delete, watch]
 
-  # Workloads: read the pod template that a workloadRef refers to
+  # Workloads: read the pod template that a workloadRef refers to, and find those
+  # that a NetworkMatrix doesn't list
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]
-    verbs: [get]
+    verbs: [get, list]
 
   # ConfigMaps: store probe configuration
   - apiGroups: [""]

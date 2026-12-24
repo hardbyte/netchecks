@@ -4,6 +4,7 @@ from enum import Enum
 from pathlib import Path
 
 import typer
+import yaml
 from rich import print_json
 from rich.console import Console
 from rich.markup import escape
@@ -12,6 +13,7 @@ from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE
 from netcheck.checks.http import NetcheckHttpMethod
 from netcheck.checks.postgres import DEFAULT_POSTGRES_VALIDATION_RULE
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE
+from netcheck.matrix import BaselineError, matrix_baseline
 from netcheck.runner import check_individual_assertion, run_from_config
 from netcheck.validation import NetcheckConfigError
 from netcheck.version import NETCHECK_VERSION
@@ -128,6 +130,31 @@ def run(
     statuses = {result["status"] for assertion in overall_results["assertions"] for result in assertion["results"]}
     if exit_code and statuses != {"pass"}:
         raise typer.Exit(code=EXIT_CODE_ASSERTION_FAILED)
+
+
+@app.command(name="matrix-baseline")
+def print_matrix_baseline(
+    file: typer.FileText = typer.Argument(
+        "-", help="JSON list with a NetworkMatrix and its ClusterPolicyReport. Read from stdin by default"
+    ),
+):
+    """
+    Add the access that a NetworkMatrix found to its allowFrom lists
+
+    Prints the changed manifest, for example from:
+    kubectl get networkmatrix/shop clusterpolicyreport/shop -o json | netcheck matrix-baseline
+    """
+    try:
+        manifest, notes = matrix_baseline(json.load(file))
+    except (json.JSONDecodeError, BaselineError) as e:
+        err_console.print(f"Can't create a baseline: {e}", markup=False)
+        raise typer.Exit(code=1) from None
+
+    for note in notes:
+        err_console.print(note, markup=False, soft_wrap=True)
+    typer.echo("# Review each source in allowFrom before you apply this. It includes all access")
+    typer.echo("# that was possible, also if it shouldn't be.")
+    typer.echo(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), nl=False)
 
 
 @app.command()
