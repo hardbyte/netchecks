@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 
 from netcheck import runner as netcheck_runner
 from netcheck.cli import NetcheckTestType, app
-from netcheck.runner import EXPECTED_VALUES, RULE_TYPES, check_individual_assertion, run_from_config
+from netcheck.runner import EXPECTED_VALUES, RULE_TYPES, check_individual_assertion, run_from_config, validate_rule
 from netcheck.validation import NetcheckConfigError
 
 cli = CliRunner()
@@ -303,7 +303,7 @@ def test_non_boolean_result_is_an_error_for_every_type(expected, server, closed_
         ({"type": "tcp", "host": "h", "port": 65536}, "'port' must be a number"),
         ({"type": "dns"}, "'host' must be a non-empty string"),
         ({"type": "postgres", "dsn": "d"}, "'query' must be a non-empty string"),
-        ({"type": "postgres-grants"}, "'dsn' must be a non-empty string"),
+        ({"type": "postgres-grants"}, "'dsn' must be a string"),
     ],
 )
 def test_invalid_rule_stops_the_run_before_any_check(server, tmp_path, invalid, message):
@@ -346,6 +346,11 @@ def test_syntax_error_does_not_quote_a_templated_pattern():
     with pytest.raises(NetcheckConfigError) as e:
         run_rule("data.x == '{{ ctx.secret }}'", contexts, type="internal")
     assert SECRET not in str(e.value)
+
+
+def test_empty_dsn_leaves_the_connection_settings_to_libpq():
+    validate_rule({"type": "postgres", "dsn": "", "query": "select 1"})
+    validate_rule({"type": "postgres-grants", "dsn": ""})
 
 
 @pytest.mark.parametrize("command", [["http"], ["dns"], ["tcp"], ["postgres", "--dsn", "d", "--query", "q"]])

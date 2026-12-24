@@ -51,8 +51,9 @@ def validate_rule(rule: dict):
         raise NetcheckConfigError("'expected' must be 'pass' or 'fail'")
 
     for field in _REQUIRED_STRINGS.get(rule["type"], ()):
-        if not isinstance(rule.get(field), str) or not rule[field]:
-            raise NetcheckConfigError(f"'{field}' must be a non-empty string")
+        # An empty DSN is valid, since libpq then connects with PGHOST and similar variables
+        if not isinstance(rule.get(field), str) or not (rule[field] or field == "dsn"):
+            raise NetcheckConfigError(f"'{field}' must be a {'' if field == 'dsn' else 'non-empty '}string")
     if rule["type"] == "tcp":
         try:
             valid_port = 1 <= int(rule.get("port")) <= 65535
