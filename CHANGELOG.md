@@ -61,7 +61,7 @@
 - **A blocked result needs two attempts.** Plugins can also be slow to apply the rules that allow a new pod's traffic, so access that is allowed could look blocked and an `expected: fail` rule could pass. Probes now check blocked `http` and `tcp` destinations again at the end of a run ([#368](https://github.com/hardbyte/netchecks/issues/368)).
 - **A scheduled probe that can't start no longer keeps an old `pass`.** Its pod stayed pending, and a new one was added on every run. A run is now stopped at a deadline and reported as `error`, and runs of the same assertion don't overlap.
 - Results are no longer presented as current if the assertion can't run, for example because of an invalid spec, a name conflict or a missing workload. The PolicyReport then has an `error` for every rule, and `status.summary` is removed.
-- An edit whose Job or CronJob Kubernetes rejects, for example because of an invalid `schedule` or label, no longer leaves an old `pass` in the PolicyReport. Its rules are an `error`, and the status reason is `ProbeRejected`.
+- An edit whose Job or CronJob Kubernetes rejects, for example because of an invalid `schedule`, an admission policy or a quota, no longer leaves an old `pass` in the PolicyReport. Its rules are an `error`, and the status reason is `ProbeRejected`.
 - A probe that doesn't report exactly one result per rule is an `error`.
 - The labels of a workload are removed from a probe pod when its Job has finished. They would otherwise stop PodDisruptionBudgets from allowing evictions, and HorizontalPodAutoscalers from scaling, for as long as the Job existed.
 - The results of a run are kept if its pod is deleted before its Job, for example along with its node. The status used to go back to `Progressing`.
