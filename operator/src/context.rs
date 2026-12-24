@@ -159,6 +159,8 @@ pub struct ProbePodConfig {
     pub active_deadline_seconds: NonZeroU32,
     /// How long a probe waits before its first check.
     pub start_delay_seconds: u32,
+    /// How long a probe waits before it repeats the checks that were blocked.
+    pub recheck_delay_seconds: u32,
 }
 
 impl Default for ProbePodConfig {
@@ -192,6 +194,7 @@ impl Default for ProbePodConfig {
             affinity: None,
             active_deadline_seconds: NonZeroU32::new(900).expect("not zero"),
             start_delay_seconds: 5,
+            recheck_delay_seconds: 10,
         }
     }
 }
@@ -247,6 +250,11 @@ impl ProbePodConfig {
                 &mut settings,
                 "startDelaySeconds",
                 defaults.start_delay_seconds,
+            ),
+            recheck_delay_seconds: take_setting(
+                &mut settings,
+                "recheckDelaySeconds",
+                defaults.recheck_delay_seconds,
             ),
         }
     }
@@ -435,7 +443,8 @@ mod tests {
                 "tolerations": [{"key": "dedicated", "operator": "Exists"}],
                 "affinity": {"nodeAffinity": {}},
                 "activeDeadlineSeconds": 60,
-                "startDelaySeconds": 0
+                "startDelaySeconds": 0,
+                "recheckDelaySeconds": 3
             }"#,
         );
         assert_eq!(config.pod_security_context.run_as_user, Some(1234));
@@ -451,6 +460,7 @@ mod tests {
         assert!(config.affinity.unwrap().node_affinity.is_some());
         assert_eq!(config.active_deadline_seconds.get(), 60);
         assert_eq!(config.start_delay_seconds, 0);
+        assert_eq!(config.recheck_delay_seconds, 3);
     }
 
     #[test]

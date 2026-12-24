@@ -129,6 +129,11 @@ probeConfig:
   # give the wrong result.
   startDelaySeconds: 5
 
+  # How long a probe waits, after its last check, before it checks blocked
+  # destinations again. Network plugins can be slow to apply the rules that allow
+  # access to or from a new pod, which then looks blocked. 0 turns this off.
+  recheckDelaySeconds: 10
+
   # The settings below apply to every probe pod. A NetworkAssertion can override
   # annotations, nodeSelector, tolerations and affinity in `spec.template`, but
   # not the security contexts.

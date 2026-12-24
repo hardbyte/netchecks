@@ -263,6 +263,10 @@ $ netcheck run --config tests/testdata/dns-config.json --exit-code
 `--start-delay SECONDS`, or the environment variable `NETCHECK_START_DELAY`, waits before the first check. Use it in a new
 pod, whose network policies can take a moment to apply.
 
+`--recheck-delay SECONDS`, or `NETCHECK_RECHECK_DELAY`, checks blocked `http` and `tcp` destinations a second time, that
+long after the last check. The rules that allow a new pod's traffic can take longer to apply, and until then access that
+is allowed looks blocked. The second result replaces the first.
+
 Each rule needs a `type`, one of `dns`, `http`, `tcp`, `internal`, `postgres` or `postgres-grants`. `expected` can be `pass`
 (the default) or `fail`. The configuration is checked before any rule runs.
 
