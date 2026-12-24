@@ -11,9 +11,18 @@ rules:
     resources: [networkassertions/status]
     verbs: [patch, update]
 
+  # NetworkMatrices: watch and reconcile. Updating finalizers is needed to own Jobs
+  # where the admission plugin OwnerReferencesPermissionEnforcement is enabled.
+  - apiGroups: [netchecks.io]
+    resources: [networkmatrices]
+    verbs: [list, get, watch]
+  - apiGroups: [netchecks.io]
+    resources: [networkmatrices/status, networkmatrices/finalizers]
+    verbs: [update]
+
   # PolicyReports: create and update from probe results
   - apiGroups: [wgpolicyk8s.io]
-    resources: [policyreports]
+    resources: [policyreports, clusterpolicyreports]
     verbs: [get, create, update]
 
   # Jobs and CronJobs: create probe workloads
@@ -21,7 +30,7 @@ rules:
     resources: [jobs, cronjobs]
     verbs: [create, list, get, update, delete, watch]
 
-  # Workloads: read the pod template that spec.workloadRef refers to
+  # Workloads: read the pod template that a workloadRef refers to
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]
     verbs: [get]

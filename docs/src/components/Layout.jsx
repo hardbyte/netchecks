@@ -33,6 +33,7 @@ const navigation = [
             {title: 'Probe pods', href: '/docs/probe-pods'},
             {title: 'Custom validation rules', href: '/docs/custom-validation-rules'},
             {title: 'External data', href: '/docs/external-data'},
+            {title: 'Network matrix', href: '/docs/network-matrix'},
         ],
     },
     {

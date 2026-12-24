@@ -106,7 +106,7 @@ def netchecks(k8s_namespace):
         print("Uninstalling netchecks-operator")
         try:
             subprocess.run(
-                "kubectl delete -A NetworkAssertions --all --timeout=30s",
+                "kubectl delete -A NetworkAssertions,NetworkMatrices --all --timeout=30s",
                 shell=True,
                 check=True,
             )

@@ -159,6 +159,11 @@ fn name_conflict(kind: &'static str, name: &str) -> ReconcileError {
     ReconcileError::NameConflict {
         kind,
         name: name.to_string(),
+        // The other objects of a NetworkMatrix have names that aren't its own.
+        owner: match kind {
+            "ClusterPolicyReport" => "NetworkMatrix",
+            _ => "NetworkAssertion",
+        },
     }
 }
 

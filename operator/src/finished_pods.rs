@@ -56,27 +56,42 @@ pub async fn reset_labels_of_finished_pods(
         .items;
 
     let may_release = !stands_in_for_daemon_set(na);
+    let own_labels = probe_labels(&name);
     for job in &jobs {
-        for pod in pods_of_job(pods.clone(), job) {
-            let Some(labels) = label_changes(&pod, job, &name) else {
-                continue;
-            };
-            if may_release {
-                release(&pods_api, &pod).await?;
-            }
-            patch(&pods_api, &pod, json!({"labels": labels})).await?;
-            tracing::debug!(pod = %pod.name_any(), "reset the labels of a finished probe pod");
+        reset_labels_of_job(&pods_api, job, &pods, &own_labels, may_release).await?;
+    }
+    Ok(())
+}
+
+/// Give the finished pods of a finished Job the labels in `own_labels`.
+///
+/// `may_release` must be false if the pods stand in for a DaemonSet, whose controller
+/// adopts any pod with its labels that has no controller, even a finished one, and
+/// then deletes it.
+pub async fn reset_labels_of_job(
+    pods_api: &Api<Pod>,
+    job: &Job,
+    pods: &[Pod],
+    own_labels: &BTreeMap<String, String>,
+    may_release: bool,
+) -> Result<(), ReconcileError> {
+    for pod in pods_of_job(pods.to_vec(), job) {
+        let Some(labels) = label_changes(&pod, job, own_labels) else {
+            continue;
+        };
+        if may_release {
+            release(pods_api, &pod).await?;
         }
+        patch(pods_api, &pod, json!({"labels": labels})).await?;
+        tracing::debug!(pod = %pod.name_any(), "reset the labels of a finished probe pod");
     }
     Ok(())
 }
 
 /// Whether the probe has the labels of a DaemonSet.
 ///
-/// Its controller adopts any pod with those labels that has no controller, even a
-/// finished one, and then deletes it. There is nothing to gain from [`release`]
-/// either: a budget that has to know the size of a DaemonSet never works, and the
-/// others don't count finished pods.
+/// Nothing is lost by not releasing its pods: a budget that has to know the size of a
+/// DaemonSet never works, and the others don't count finished pods.
 fn stands_in_for_daemon_set(na: &NetworkAssertion) -> bool {
     na.spec
         .workload_ref
@@ -144,12 +159,15 @@ fn without_controller(pod: &Pod) -> Vec<OwnerReference> {
 ///
 /// Only labels from the Job's template are removed. Others were added by
 /// Kubernetes, which needs them, or by something else in the cluster.
-fn label_changes(pod: &Pod, job: &Job, name: &str) -> Option<BTreeMap<String, Option<String>>> {
+fn label_changes(
+    pod: &Pod,
+    job: &Job,
+    own_labels: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, Option<String>>> {
     let phase = pod.status.as_ref()?.phase.as_deref()?;
     if !matches!(phase, "Succeeded" | "Failed") {
         return None;
     }
-    let own_labels = probe_labels(name);
     let template_labels = job.spec.as_ref()?.template.metadata.as_ref()?.labels.iter();
     let mut changes: BTreeMap<_, _> = template_labels
         .flatten()
@@ -197,23 +215,33 @@ mod tests {
         labels["added-by-something-else"] = json!("yes");
 
         for phase in ["Succeeded", "Failed"] {
-            let changes =
-                label_changes(&pod(phase, labels.clone()), &job(template.clone()), "probe");
+            let changes = label_changes(
+                &pod(phase, labels.clone()),
+                &job(template.clone()),
+                &probe_labels("probe"),
+            );
             assert_eq!(
                 json!(changes),
                 json!({"app": null, "app.kubernetes.io/name": "netchecks"})
             );
         }
         for phase in ["Running", "Pending", "Unknown"] {
-            let changes =
-                label_changes(&pod(phase, labels.clone()), &job(template.clone()), "probe");
+            let changes = label_changes(
+                &pod(phase, labels.clone()),
+                &job(template.clone()),
+                &probe_labels("probe"),
+            );
             assert_eq!(changes, None);
         }
 
         labels["app.kubernetes.io/name"] = json!("netchecks");
         labels.as_object_mut().unwrap().remove("app");
         assert_eq!(
-            label_changes(&pod("Succeeded", labels), &job(template), "probe"),
+            label_changes(
+                &pod("Succeeded", labels),
+                &job(template),
+                &probe_labels("probe")
+            ),
             None
         );
     }

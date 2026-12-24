@@ -16,6 +16,8 @@ use crate::observability::OperatorObservability;
 pub const POLICY_REPORT_GROUP: &str = "wgpolicyk8s.io";
 /// Kind of the report resource written per NetworkAssertion.
 pub const POLICY_REPORT_KIND: &str = "PolicyReport";
+/// Kind of the report resource written per NetworkMatrix.
+pub const CLUSTER_POLICY_REPORT_KIND: &str = "ClusterPolicyReport";
 /// Versions the operator can write, most preferred first.
 ///
 /// `convert_results_for_policy_report` emits the v1alpha2/v1beta1 result schema
@@ -34,10 +36,13 @@ pub enum DiscoveryError {
     GroupMissing,
 
     #[error(
-        "the {POLICY_REPORT_GROUP} API group is served (versions: {0}) but none of the versions \
-         this operator supports (v1beta1, v1alpha2) provides the {POLICY_REPORT_KIND} kind"
+        "the {POLICY_REPORT_GROUP} API group is served (versions: {versions}) but none of the \
+         versions this operator supports (v1beta1, v1alpha2) provides the {kind} kind"
     )]
-    UnsupportedVersions(String),
+    UnsupportedVersions {
+        versions: String,
+        kind: &'static str,
+    },
 
     #[error("failed to discover the {POLICY_REPORT_GROUP} API group: {0}")]
     Kube(#[from] kube::Error),
@@ -53,13 +58,14 @@ pub fn select_policy_report_version<'a>(served: &[&'a str]) -> Option<&'a str> {
         .find_map(|wanted| served.iter().find(|v| *v == wanted).copied())
 }
 
-/// Resolve the `PolicyReport` API resource from cluster discovery.
+/// Resolve the API resource of a kind of report from cluster discovery.
 ///
 /// `wgpolicyk8s.io` is a shared API group whose CRDs are distributed by several
 /// projects (netchecks, Kyverno, Trivy, Kubescape, ...) that serve different
 /// version sets, so the version must not be hardcoded.
 pub async fn discover_policy_report_resource(
     client: &kube::Client,
+    kind: &'static str,
 ) -> Result<ApiResource, DiscoveryError> {
     let group = match kube::discovery::group(client, POLICY_REPORT_GROUP).await {
         Ok(group) => group,
@@ -72,7 +78,7 @@ pub async fn discover_policy_report_resource(
         group
             .versioned_resources(version)
             .into_iter()
-            .find(|(ar, _)| ar.kind == POLICY_REPORT_KIND)
+            .find(|(ar, _)| ar.kind == kind)
             .map(|(ar, _)| ar)
     };
 
@@ -81,7 +87,10 @@ pub async fn discover_policy_report_resource(
         .iter()
         .filter(|wanted| served.contains(wanted))
         .find_map(|version| has_kind(version))
-        .ok_or_else(|| DiscoveryError::UnsupportedVersions(served.join(", ")))
+        .ok_or_else(|| DiscoveryError::UnsupportedVersions {
+            versions: served.join(", "),
+            kind,
+        })
 }
 
 /// Operator configuration loaded from environment variables.
@@ -285,6 +294,8 @@ pub struct OperatorContext {
     pub observability: OperatorObservability,
     /// PolicyReport API resource, discovered from the cluster on first use.
     policy_report_resource: OnceCell<ApiResource>,
+    /// The same for ClusterPolicyReport.
+    cluster_policy_report_resource: OnceCell<ApiResource>,
 }
 
 impl OperatorContext {
@@ -298,6 +309,7 @@ impl OperatorContext {
             config,
             observability,
             policy_report_resource: OnceCell::new(),
+            cluster_policy_report_resource: OnceCell::new(),
         }
     }
 
@@ -306,16 +318,39 @@ impl OperatorContext {
     /// Discovered once and cached; a failed discovery is not cached so that a
     /// CRD installed after the operator started is picked up on the next call.
     pub async fn policy_report_resource(&self) -> Result<&ApiResource, DiscoveryError> {
-        self.policy_report_resource
-            .get_or_try_init(|| async {
-                let resource = discover_policy_report_resource(&self.kube_client).await?;
-                tracing::info!(
-                    api_version = %resource.api_version,
-                    "resolved PolicyReport API version from cluster discovery"
-                );
-                Ok(resource)
-            })
-            .await
+        Self::resolve(
+            &self.policy_report_resource,
+            &self.kube_client,
+            POLICY_REPORT_KIND,
+        )
+        .await
+    }
+
+    /// The ClusterPolicyReport API resource served by this cluster.
+    pub async fn cluster_policy_report_resource(&self) -> Result<&ApiResource, DiscoveryError> {
+        Self::resolve(
+            &self.cluster_policy_report_resource,
+            &self.kube_client,
+            CLUSTER_POLICY_REPORT_KIND,
+        )
+        .await
+    }
+
+    async fn resolve<'a>(
+        cell: &'a OnceCell<ApiResource>,
+        client: &kube::Client,
+        kind: &'static str,
+    ) -> Result<&'a ApiResource, DiscoveryError> {
+        cell.get_or_try_init(|| async {
+            let resource = discover_policy_report_resource(client, kind).await?;
+            tracing::info!(
+                api_version = %resource.api_version,
+                kind,
+                "resolved report API version from cluster discovery"
+            );
+            Ok(resource)
+        })
+        .await
     }
 }
 

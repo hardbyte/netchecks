@@ -1,0 +1,242 @@
+{{- if and (include "netchecks.crds.install" .) .Values.crds.groups.netchecks }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: networkmatrices.netchecks.io
+  {{- with (include "netchecks.crds.annotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+  labels:
+    app.kubernetes.io/part-of: netcheck
+spec:
+  scope: Cluster
+  group: netchecks.io
+  names:
+    kind: NetworkMatrix
+    listKind: NetworkMatrixList
+    plural: networkmatrices
+    singular: networkmatrix
+    shortNames:
+      - nmx
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - jsonPath: .spec.schedule
+          name: Schedule
+          type: string
+        - jsonPath: '.status.conditions[?(@.type=="Ready")].status'
+          name: Ready
+          type: string
+        - jsonPath: '.status.conditions[?(@.type=="UndeclaredAccess")].status'
+          name: Undeclared
+          type: string
+        - jsonPath: .status.lastRound.completionTime
+          name: Last round
+          type: date
+        - jsonPath: '.status.conditions[?(@.type=="Ready")].message'
+          name: Message
+          type: string
+          priority: 1
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            NetworkMatrix checks which workloads can reach which destinations, and reports the
+            result in a ClusterPolicyReport with the same name.
+          required:
+            - spec
+          x-kubernetes-validations:
+            - rule: size(self.metadata.name) <= 63
+              message: the name of a NetworkMatrix can have at most 63 characters
+          properties:
+            spec:
+              type: object
+              required:
+                - sources
+                - destinations
+              x-kubernetes-validations:
+                - rule: size(self.sources) * size(self.destinations) <= 1000
+                  message: a matrix can have at most 1000 combinations of sources and destinations
+              properties:
+                schedule:
+                  description: >-
+                    When to check again, in cron format and UTC. A round also runs right away for
+                    new or changed sources and destinations. Without a schedule, only those run.
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                suspend:
+                  description: Don't start any new rounds. One that is running is finished.
+                  type: boolean
+                sources:
+                  description: >-
+                    The workloads to check as. A probe pod with the labels, service account name and
+                    other network settings of the workload's pods runs in its namespace.
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - name
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - namespace
+                      - workloadRef
+                    properties:
+                      name:
+                        description: Name for this source in the matrix and its results.
+                        type: string
+                        maxLength: 40
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                      namespace:
+                        description: Namespace of the workload.
+                        type: string
+                        maxLength: 63
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                      workloadRef:
+                        type: object
+                        required:
+                          - kind
+                          - name
+                        properties:
+                          kind:
+                            type: string
+                            enum: [Deployment, StatefulSet, DaemonSet]
+                          name:
+                            type: string
+                            maxLength: 253
+                            pattern: '^[a-z0-9]([-.a-z0-9]*[a-z0-9])?$'
+                destinations:
+                  description: What every source tries to reach.
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - name
+                  items:
+                    type: object
+                    required:
+                      - name
+                    x-kubernetes-validations:
+                      - rule: has(self.tcp) != has(self.http)
+                        message: exactly one of tcp and http must be set
+                    properties:
+                      name:
+                        description: Name for this destination in the matrix and its results.
+                        type: string
+                        maxLength: 63
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                      tcp:
+                        description: Reached if a TCP connection can be opened.
+                        type: object
+                        required:
+                          - host
+                          - port
+                        properties:
+                          host:
+                            type: string
+                            maxLength: 253
+                            pattern: '^[-_.:a-zA-Z0-9]+$'
+                          port:
+                            type: integer
+                            format: int32
+                            minimum: 1
+                            maximum: 65535
+                      http:
+                        description: >-
+                          Reached if there is any response to a GET request, including errors and
+                          redirects.
+                        type: object
+                        required:
+                          - url
+                        properties:
+                          url:
+                            type: string
+                            maxLength: 2048
+                            pattern: '^https?://[^\s{}]+$'
+                      timeoutSeconds:
+                        description: How long to wait for the destination.
+                        type: integer
+                        format: int32
+                        minimum: 1
+                        maximum: 60
+                        default: 5
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - type
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: ["True", "False", Unknown]
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                currentRound:
+                  description: The round that is running.
+                  type: object
+                  properties:
+                    startTime:
+                      type: string
+                      format: date-time
+                    completionTime:
+                      type: string
+                      format: date-time
+                    specHash:
+                      description: Identifies the sources and destinations that the round is for.
+                      type: string
+                lastRound:
+                  description: The last round that finished.
+                  type: object
+                  properties:
+                    startTime:
+                      type: string
+                      format: date-time
+                    completionTime:
+                      type: string
+                      format: date-time
+                    specHash:
+                      description: Identifies the sources and destinations that the round is for.
+                      type: string
+                summary:
+                  description: Number of checks in the last round by result.
+                  type: object
+                  properties:
+                    pass:
+                      type: integer
+                    fail:
+                      type: integer
+                    warn:
+                      type: integer
+                    error:
+                      type: integer
+                    skip:
+                      type: integer
+{{- end }}
