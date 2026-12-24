@@ -260,6 +260,9 @@ $ netcheck run --config tests/testdata/dns-config.json --exit-code
 | 2 | The command line arguments are invalid |
 | 3 | With `--exit-code`, the status of at least one rule is `fail` or `error`, or there were no rules to run |
 
+`--start-delay SECONDS`, or the environment variable `NETCHECK_START_DELAY`, waits before the first check. Use it in a new
+pod, whose network policies can take a moment to apply.
+
 Each rule needs a `type`, one of `dns`, `http`, `tcp`, `internal`, `postgres` or `postgres-grants`. `expected` can be `pass`
 (the default) or `fail`. The configuration is checked before any rule runs.
 

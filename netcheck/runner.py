@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import time
 
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE, dns_lookup_check
 from netcheck.checks.http import (
@@ -77,7 +78,13 @@ def run_from_config(
     err_console,
     verbose: bool = False,
     include_context: bool = False,
+    start_delay: int = 0,
 ):
+    """
+    Run every rule of a configuration, after checking that all of them are valid.
+
+    `start_delay` is how many seconds to wait before the first check.
+    """
     if verbose:
         err_console.print(f"Loaded {len(netchecks_config['assertions'])} assertions")
 
@@ -133,6 +140,12 @@ def run_from_config(
             except NetcheckConfigError as e:
                 rule_name = rule.get("name", "unnamed")
                 raise NetcheckConfigError(f"Assertion '{assertion['name']}', rule '{rule_name}': {e}") from None
+
+    # Network plugins often start a pod before they have applied its network policies. Until then a
+    # destination that will be blocked can be reached, and the reverse, so the first checks would
+    # report something that isn't true a moment later.
+    if start_delay:
+        time.sleep(start_delay)
 
     # Run each test
     for assertion in netchecks_config["assertions"]:
