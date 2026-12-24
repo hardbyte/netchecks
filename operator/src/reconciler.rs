@@ -88,6 +88,9 @@ pub enum ReconcileError {
     #[error("cannot stand in for the workload in spec.workloadRef: {0}")]
     UnsupportedWorkload(String),
 
+    #[error("Kubernetes rejected the probe's {kind}: {message}")]
+    ProbeRejected { kind: &'static str, message: String },
+
     #[error("cannot write PolicyReport: {0}")]
     PolicyReportDiscovery(#[from] DiscoveryError),
 }
@@ -105,7 +108,23 @@ impl ReconcileError {
                 | Self::NameConflict { .. }
                 | Self::WorkloadNotFound { .. }
                 | Self::UnsupportedWorkload(_)
+                | Self::ProbeRejected { .. }
         )
+    }
+
+    /// Tell a Job or CronJob that the API server considers invalid apart from
+    /// errors that can go away by themselves.
+    ///
+    /// Not everything in a spec is validated here, such as the cron schedule and
+    /// the labels in `spec.template`.
+    fn or_probe_rejected(self, kind: &'static str) -> Self {
+        match self {
+            Self::Kube(kube::Error::Api(err)) if err.code == 422 => Self::ProbeRejected {
+                kind,
+                message: err.message.clone(),
+            },
+            other => other,
+        }
     }
 }
 
@@ -252,7 +271,9 @@ async fn reconcile_inner(
     let mut job_owners = vec![uid.clone()];
     if let Some(schedule) = &resource.spec.schedule {
         let cron_job = build_cron_job(&resource, probe_job_spec, schedule)?;
-        let cron_job = ensure_cron_job(&ctx.kube_client, &namespace, &uid, cron_job).await?;
+        let cron_job = ensure_cron_job(&ctx.kube_client, &namespace, &uid, cron_job)
+            .await
+            .map_err(|err| err.or_probe_rejected("CronJob"))?;
         job_owners.extend(cron_job.uid());
         let active = cron_job.status.and_then(|status| status.active);
         for job_name in active.into_iter().flatten().filter_map(|job| job.name) {
@@ -263,7 +284,9 @@ async fn reconcile_inner(
         }
     } else {
         let job = build_job(&resource, probe_job_spec)?;
-        ensure_job(&ctx.kube_client, &namespace, &job, existing_job.as_ref()).await?;
+        ensure_job(&ctx.kube_client, &namespace, &job, existing_job.as_ref())
+            .await
+            .map_err(|err| err.or_probe_rejected("Job"))?;
         if let Some(job) = existing_job.filter(|_| job_is_current) {
             let jobs: Api<Job> = Api::namespaced(ctx.kube_client.clone(), &namespace);
             ensure_deadline(&jobs, job, &job_owners, &ctx.config).await?;
@@ -369,7 +392,9 @@ pub fn error_policy(
         ReconcileError::NameConflict { .. } => Action::requeue(Duration::from_secs(15)),
         // Often deployed at the same time as the assertion.
         ReconcileError::WorkloadNotFound { .. } => Action::requeue(Duration::from_secs(60)),
-        ReconcileError::UnsupportedWorkload(_) => Action::requeue(Duration::from_secs(300)),
+        ReconcileError::UnsupportedWorkload(_) | ReconcileError::ProbeRejected { .. } => {
+            Action::requeue(Duration::from_secs(300))
+        }
         // Usually a missing/foreign CRD; give an operator time to install it.
         ReconcileError::PolicyReportDiscovery(_) => Action::requeue(Duration::from_secs(60)),
         _ => Action::requeue(Duration::from_secs(30)),
@@ -526,6 +551,7 @@ async fn update_status_error(
         ReconcileError::NameConflict { .. } => "NameConflict",
         ReconcileError::WorkloadNotFound { .. } => "WorkloadNotFound",
         ReconcileError::UnsupportedWorkload(_) => "UnsupportedWorkload",
+        ReconcileError::ProbeRejected { .. } => "ProbeRejected",
         ReconcileError::PolicyReportDiscovery(_) => "PolicyReportApiUnavailable",
         _ => "ReconcileError",
     };
@@ -2301,6 +2327,17 @@ mod tests {
         assert!(ReconcileError::InvalidSpec(String::new()).invalidates_results());
         let discovery = ReconcileError::PolicyReportDiscovery(DiscoveryError::GroupMissing);
         assert!(!discovery.invalidates_results());
+    }
+
+    #[test]
+    fn only_a_rejected_probe_invalidates_results_after_a_failed_write() {
+        for (code, invalidates) in [(422, true), (403, false), (409, false), (500, false)] {
+            let status = kube::core::Status::failure("spec.schedule: Invalid value", "")
+                .with_code(code)
+                .boxed();
+            let err = ReconcileError::Kube(kube::Error::Api(status)).or_probe_rejected("CronJob");
+            assert_eq!(err.invalidates_results(), invalidates, "{code}");
+        }
     }
 
     #[test]
