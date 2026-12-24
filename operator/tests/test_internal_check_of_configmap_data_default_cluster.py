@@ -56,7 +56,7 @@ def test_internal_check(netchecks, k8s_namespace, test_file_path):
     _trigger_re_evaluation_of_assertion(assertion_name, k8s_namespace, suffix)
 
     # Assert that a Job gets created in the same namespace
-    _assert_job_created(assertion_name + suffix, k8s_namespace)
+    _assert_job_created(f"{assertion_name}-{suffix}", k8s_namespace)
     print("waiting for job completion")
     subprocess.run(
         f"kubectl wait Job/{assertion_name}-{suffix} -n {k8s_namespace} --for condition=complete --timeout=60s",

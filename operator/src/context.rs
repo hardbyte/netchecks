@@ -1,6 +1,12 @@
 //! Shared operator context — configuration, Kubernetes client, and observability.
 
-use k8s_openapi::api::core::v1::ResourceRequirements;
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+
+use k8s_openapi::api::core::v1::{
+    Affinity, Capabilities, LocalObjectReference, PodSecurityContext, ResourceRequirements,
+    SeccompProfile, SecurityContext, Toleration,
+};
 use kube::discovery::ApiResource;
 use tokio::sync::OnceCell;
 
@@ -90,6 +96,8 @@ pub struct OperatorConfig {
     /// Default resource requests/limits applied to probe containers.
     /// `None` means no resources stanza is set on created Jobs (cluster default).
     pub probe_resources: Option<ResourceRequirements>,
+    /// Pod settings applied to every probe, before per-assertion overrides.
+    pub probe_pod: ProbePodConfig,
     /// Maximum number of results stored in a PolicyReport.
     pub policy_report_max_results: usize,
 }
@@ -105,6 +113,9 @@ impl OperatorConfig {
             probe_image_pull_policy: std::env::var("PROBE_IMAGE_PULL_POLICY")
                 .unwrap_or_else(|_| "IfNotPresent".to_string()),
             probe_resources: parse_probe_resources(),
+            probe_pod: std::env::var("PROBE_POD_CONFIG")
+                .map(|raw| ProbePodConfig::from_json(&raw))
+                .unwrap_or_default(),
             policy_report_max_results: std::env::var("POLICY_REPORT_MAX_RESULTS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -131,6 +142,128 @@ fn parse_probe_resources() -> Option<ResourceRequirements> {
             );
             None
         }
+    }
+}
+
+/// Pod settings applied to every probe pod.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbePodConfig {
+    pub pod_security_context: PodSecurityContext,
+    pub security_context: SecurityContext,
+    pub image_pull_secrets: Vec<LocalObjectReference>,
+    pub annotations: BTreeMap<String, String>,
+    pub node_selector: BTreeMap<String, String>,
+    pub tolerations: Vec<Toleration>,
+    pub affinity: Option<Affinity>,
+    /// How long a probe Job can take, including its retries.
+    pub active_deadline_seconds: NonZeroU32,
+    /// How long a probe waits before its first check.
+    pub start_delay_seconds: u32,
+}
+
+impl Default for ProbePodConfig {
+    /// Security settings accepted by the `restricted` Pod Security Standard.
+    ///
+    /// No user or group ID is set because OpenShift assigns them per namespace;
+    /// the probe image itself runs as a non-root user.
+    fn default() -> Self {
+        Self {
+            pod_security_context: PodSecurityContext {
+                run_as_non_root: Some(true),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    localhost_profile: None,
+                }),
+                ..Default::default()
+            },
+            security_context: SecurityContext {
+                allow_privilege_escalation: Some(false),
+                capabilities: Some(Capabilities {
+                    drop: Some(vec!["ALL".to_string()]),
+                    add: None,
+                }),
+                read_only_root_filesystem: Some(true),
+                ..Default::default()
+            },
+            image_pull_secrets: Vec::new(),
+            annotations: BTreeMap::new(),
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            affinity: None,
+            active_deadline_seconds: NonZeroU32::new(900).expect("not zero"),
+            start_delay_seconds: 5,
+        }
+    }
+}
+
+impl ProbePodConfig {
+    /// Parse the JSON object in `PROBE_POD_CONFIG`, keyed like `probeConfig` in
+    /// the Helm values.
+    ///
+    /// Each setting is parsed on its own, and one that is missing or malformed
+    /// keeps its default. A mistake can therefore not remove the security
+    /// settings; they only change when valid replacements are given.
+    pub fn from_json(raw: &str) -> Self {
+        let defaults = Self::default();
+        if raw.trim().is_empty() {
+            return defaults;
+        }
+        let mut settings: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(
+            raw,
+        ) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(%error, "PROBE_POD_CONFIG is not a JSON object; using defaults");
+                return defaults;
+            }
+        };
+        Self {
+            pod_security_context: take_setting(
+                &mut settings,
+                "podSecurityContext",
+                defaults.pod_security_context,
+            ),
+            security_context: take_setting(
+                &mut settings,
+                "securityContext",
+                defaults.security_context,
+            ),
+            image_pull_secrets: take_setting(
+                &mut settings,
+                "imagePullSecrets",
+                defaults.image_pull_secrets,
+            ),
+            annotations: take_setting(&mut settings, "podAnnotations", defaults.annotations),
+            node_selector: take_setting(&mut settings, "nodeSelector", defaults.node_selector),
+            tolerations: take_setting(&mut settings, "tolerations", defaults.tolerations),
+            affinity: take_setting(&mut settings, "affinity", defaults.affinity)
+                .filter(|affinity| *affinity != Affinity::default()),
+            active_deadline_seconds: take_setting(
+                &mut settings,
+                "activeDeadlineSeconds",
+                defaults.active_deadline_seconds,
+            ),
+            start_delay_seconds: take_setting(
+                &mut settings,
+                "startDelaySeconds",
+                defaults.start_delay_seconds,
+            ),
+        }
+    }
+}
+
+/// Parse one setting, keeping the default if it is missing, null or malformed.
+fn take_setting<T: serde::de::DeserializeOwned>(
+    settings: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: T,
+) -> T {
+    match settings.remove(key) {
+        None | Some(serde_json::Value::Null) => default,
+        Some(value) => serde_json::from_value(value).unwrap_or_else(|error| {
+            tracing::error!(%error, "PROBE_POD_CONFIG has an invalid `{key}`; using the default");
+            default
+        }),
     }
 }
 
@@ -222,9 +355,11 @@ mod tests {
             std::env::remove_var("PROBE_IMAGE_TAG");
             std::env::remove_var("PROBE_IMAGE_PULL_POLICY");
             std::env::remove_var("PROBE_RESOURCES");
+            std::env::remove_var("PROBE_POD_CONFIG");
             std::env::remove_var("POLICY_REPORT_MAX_RESULTS");
         }
         let config = OperatorConfig::from_env();
+        assert_eq!(config.probe_pod, ProbePodConfig::default());
         assert_eq!(config.probe_image_repository, "ghcr.io/hardbyte/netchecks");
         assert_eq!(config.probe_image_tag, "main");
         assert_eq!(config.probe_image_pull_policy, "IfNotPresent");
@@ -285,6 +420,67 @@ mod tests {
         assert!(config.probe_resources.is_none());
         unsafe {
             std::env::remove_var("PROBE_RESOURCES");
+        }
+    }
+
+    #[test]
+    fn probe_pod_config_reads_every_setting() {
+        let config = ProbePodConfig::from_json(
+            r#"{
+                "podSecurityContext": {"runAsNonRoot": true, "runAsUser": 1234},
+                "securityContext": {"readOnlyRootFilesystem": false},
+                "imagePullSecrets": [{"name": "registry"}],
+                "podAnnotations": {"team": "network"},
+                "nodeSelector": {"pool": "probes"},
+                "tolerations": [{"key": "dedicated", "operator": "Exists"}],
+                "affinity": {"nodeAffinity": {}},
+                "activeDeadlineSeconds": 60,
+                "startDelaySeconds": 0
+            }"#,
+        );
+        assert_eq!(config.pod_security_context.run_as_user, Some(1234));
+        assert_eq!(config.pod_security_context.seccomp_profile, None);
+        assert_eq!(
+            config.security_context.read_only_root_filesystem,
+            Some(false)
+        );
+        assert_eq!(config.image_pull_secrets[0].name, "registry");
+        assert_eq!(config.annotations["team"], "network");
+        assert_eq!(config.node_selector["pool"], "probes");
+        assert_eq!(config.tolerations[0].key.as_deref(), Some("dedicated"));
+        assert!(config.affinity.unwrap().node_affinity.is_some());
+        assert_eq!(config.active_deadline_seconds.get(), 60);
+        assert_eq!(config.start_delay_seconds, 0);
+    }
+
+    #[test]
+    fn malformed_probe_pod_config_keeps_the_security_defaults() {
+        let defaults = ProbePodConfig::default();
+        for raw in [
+            "",
+            "{",
+            "[]",
+            "null",
+            "{}",
+            r#"{"podSecurityContext": null, "securityContext": null, "affinity": {}}"#,
+            r#"{"podSecurityContext": "none", "securityContext": {"runAsUser": "root"}}"#,
+        ] {
+            assert_eq!(ProbePodConfig::from_json(raw), defaults, "{raw}");
+        }
+
+        // One bad setting doesn't discard the others.
+        let config = ProbePodConfig::from_json(
+            r#"{"tolerations": "all", "securityContext": 1, "nodeSelector": {"a": "b"}}"#,
+        );
+        assert_eq!(config.security_context, defaults.security_context);
+        assert_eq!(config.tolerations, []);
+        assert_eq!(config.node_selector["a"], "b");
+
+        for (deadline, delay) in [("0", "-1"), ("-1", "1.5"), ("null", "null")] {
+            let config = ProbePodConfig::from_json(&format!(
+                r#"{{"activeDeadlineSeconds": {deadline}, "startDelaySeconds": {delay}}}"#
+            ));
+            assert_eq!(config, defaults, "{deadline} {delay}");
         }
     }
 

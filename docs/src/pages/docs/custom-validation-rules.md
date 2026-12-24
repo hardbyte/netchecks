@@ -65,6 +65,7 @@ kind: NetworkAssertion
 metadata:
   name: dns-returns-specific-ip
 spec:
+  rules:
     - name: github-expected-ip
       type: dns
       server: 1.1.1.1
@@ -72,7 +73,7 @@ spec:
       expected: pass
       validate:
         message: DNS requests to cloudflare's 1.1.1.1 should contain a specific IP address for github.com
-        pattern: "data['A'].contains('20.248.137.48')"
+        pattern: "'20.248.137.48' in data['A']"
 ```
 
 ## Writing Custom Rules
@@ -139,6 +140,47 @@ data.
 {% /callout %}
 
 
+## Rules without a true or false answer
+
+{% unreleased %}
+The current release judges other results by whether they are empty, and `expected: fail` passes when a pattern can't be
+evaluated. It doesn't check rules before it runs them.
+{% /unreleased %}
+
+A pattern has to evaluate to `true` or `false`. Any other result, such as the text of `data.body`, is reported as an
+`error`. Compare the value instead: `data.body == 'true'`.
+
+A pattern can also fail to evaluate, for example because it reads a key that isn't in the data:
+
+| Situation | `expected: pass` | `expected: fail` |
+| --- | --- | --- |
+| The destination answered | `fail` | `error` |
+| The destination didn't answer, so `data['status-code']` and similar keys are missing | `fail` | depends on the [outcome](#asserting-that-access-is-blocked) |
+
+The `message` of the result gives the reason. It names keys that are written in the pattern, but never quotes the data.
+
+With `expected: fail`, check that a header or JSON body is there before you read it. This rule asserts that a server
+doesn't identify itself, and `data.headers['X-Powered-By'] == 'PHP'` on its own would be an `error` without the header:
+
+```yaml
+      expected: fail
+      validate:
+        pattern: "'X-Powered-By' in data.headers && data.headers['X-Powered-By'] == 'PHP'"
+```
+
+In the same way, use `data['status-code'] == 200 && parse_json(data.body).debug == true` if only a 200 response has a
+JSON body.
+
+{% callout title="Known limitation" type="warning" %}
+A `dns` or `postgres` rule with `expected: fail` still passes if the check failed for an unrelated reason, such as a
+DNS server failure or a wrong database password. With `expected: pass`, a pattern such as `data.success == false` has the
+same problem. Assert on `data['response-code']` or `data.sqlstate` with `expected: pass` instead.
+{% /callout %}
+
+`expected` must be `pass` or `fail`, and defaults to `pass`. The Kubernetes API server rejects a `NetworkAssertion` with
+another value or an unknown `type`. In both the operator and the CLI, an invalid rule, including a pattern with a syntax
+error, stops the run before any check is made.
+
 ## Asserting that access is blocked
 
 {% unreleased %}
@@ -157,11 +199,21 @@ records an `outcome`, which decides the result when the rule has no custom `vali
 
 If the namespace also blocks DNS, use an IP address so that the check tests the connection itself.
 
-A service that is down looks the same as one that is blocked. Pair the rule with an
-`expected: pass` rule for the same destination from somewhere that should have access.
+A service that is down looks the same as one that is blocked. Add a [control](#proving-that-a-blocked-destination-is-up)
+to tell them apart.
 
-If you add a `validate.pattern`, the rule passes when the pattern is false, whatever the response. An
-inconclusive check is still an `error`. For example, if a gateway blocks requests by answering 403,
+`expected: fail` is the simplest way to assert that access is blocked. A pattern such as `data.connected == false` with
+`expected: pass` is also true when the hostname doesn't resolve. If the check is inconclusive, an `http` or `tcp` rule
+like that is an `error` too, unless the result of the pattern depends on `data.outcome`. Use `== 'blocked'` rather than
+`!= 'reached'`, which is also true for an inconclusive check:
+
+```yaml
+        pattern: "data.outcome == 'blocked'"
+```
+
+If you add a `validate.pattern` to an `expected: fail` rule, it passes when the pattern is false, whatever the response. An
+inconclusive check is still an `error`, and so is a pattern that
+[can't be evaluated](#rules-without-a-true-or-false-answer) on the response. For example, if a gateway blocks requests by answering 403,
 assert that response directly:
 
 ```yaml
@@ -176,6 +228,119 @@ assert that response directly:
 
 `dns` and `postgres` rules don't report an outcome. For those, `expected: fail` passes whenever the
 validation rule is false.
+
+## Proving that a blocked destination is up
+
+{% unreleased %}
+`control` is ignored. Compare the results of the two assertions yourself.
+{% /unreleased %}
+
+A `control` ties an `expected: fail` rule to a rule of another `NetworkAssertion` that checks the same
+destination from somewhere that has access. The blocked result only counts if the control passed at about the
+same time:
+
+```yaml
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: storefront-egress
+  namespace: shop
+spec:
+  schedule: "*/15 * * * *"
+  workloadRef:
+    kind: Deployment
+    name: storefront
+  rules:
+    - name: database-blocked
+      type: tcp
+      host: db.shop.svc
+      port: 5432
+      expected: fail
+      control:
+        assertion: database-is-up
+        rule: database
+---
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: database-is-up
+  namespace: shop
+spec:
+  schedule: "*/15 * * * *"
+  workloadRef:
+    kind: Deployment
+    name: orders
+  rules:
+    - name: database
+      type: tcp
+      host: db.shop.svc
+      port: 5432
+      expected: pass
+```
+
+| Field | Description | Default |
+| --- | --- | --- |
+| `assertion` | Name of the other `NetworkAssertion` | (required) |
+| `rule` | Name of its rule | (required) |
+| `namespace` | Its namespace | The same namespace |
+| `maxAgeSeconds` | How far apart the two results can be | `3600` |
+
+A `pass` becomes an `error`, with a message that says why, unless the control:
+
+- is a `tcp` or `http` rule without `expected: fail`, for the same host and port. A `tcp` rule and an `http` rule
+  can control each other;
+- passed, and reached the destination, within `maxAgeSeconds` before or after this result;
+- ran with the current spec of its assertion.
+
+A `fail` stays a `fail`. While a control isn't satisfied, the operator checks it again about every minute, so
+it doesn't matter which assertion runs first. If the control fails later, but still within `maxAgeSeconds` of a
+result that it backed up, that result becomes an `error` too. Only the latest result of a control is kept, so a failure
+isn't noticed if the control has recovered before the operator checks it again.
+
+### Scheduling a control
+
+Give the control a schedule if the blocked rule has one, and make `maxAgeSeconds` longer than the control's interval.
+A control without a schedule only runs once, so scheduled results become an `error` once it is older than
+`maxAgeSeconds`.
+
+Editing any part of the control's `spec` invalidates its results until it has run again. New blocked results are an
+`error` in the meantime, which can take a full interval if the control is scheduled.
+
+### Using the same destination
+
+Hosts are compared as they are written, so use the same one in both rules. It must also mean the same thing in both
+probe pods:
+
+- If the control is in another namespace, use an IP address or a full name, such as `db.shop.svc` or
+  `db.shop.svc.cluster.local`. Short names such as `db` or `db-0.db` are looked up in the pod's own namespace first.
+  End an external name that has only one dot with another one, as in `example.com.`
+- A name can't be used if it's in the `hostAliases` of either pod, or if the pods have a different `dnsPolicy` or
+  `dnsConfig`. These are copied from the workload in `workloadRef`. Use an IP address instead.
+- Loopback addresses are never accepted.
+
+{% callout title="Service meshes" type="warning" %}
+A sidecar can accept a TCP connection itself before it connects to the destination. A `tcp` control then passes even if
+the destination is down. Use an `http` rule for the control if the destination speaks HTTP, and check the response with
+a [validation pattern](#writing-custom-rules) that the mesh's own error page doesn't match.
+{% /callout %}
+
+The `control` property of the result in the `PolicyReport` records which control was used, its result and when
+it ran.
+
+### Controls in another namespace
+
+A control reveals whether a check in its namespace passed. An assertion therefore has to list the namespaces that
+may refer to it, or `*` for all of them:
+
+```yaml
+metadata:
+  name: database-is-up
+  namespace: data
+  annotations:
+    netchecks.io/allow-control-from: "shop, checkout"
+```
+
+This is unrelated to the [compliance controls](compliance-annotations) in the `netchecks.io/controls` annotation.
 
 ## Links
 

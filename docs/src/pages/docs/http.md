@@ -71,6 +71,16 @@ spec:
         pattern: "parse_json(data.body).headers['X-Netcheck-Header'] == 'secret'"
 ```
 
+The pattern has to evaluate to `true` or `false`. See
+[rules without a true or false answer](/docs/custom-validation-rules#rules-without-a-true-or-false-answer).
+
+## Asserting That a Request Is Blocked
+
+With `expected: fail`, the rule passes only if no connection could be made. Any response is a `fail`, even a 403, and a
+hostname that doesn't resolve is an `error`. A refused connection or a timeout counts as blocked, but a service that
+isn't running causes them too, and the probe can't tell the difference. See
+[asserting that access is blocked](/docs/custom-validation-rules#asserting-that-access-is-blocked).
+
 ## JSON Request Body
 
 {% unreleased %}
