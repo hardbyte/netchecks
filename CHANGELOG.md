@@ -8,6 +8,10 @@
   - `pass` only if a connection was attempted and prevented;
   - `fail` if the destination was reached, including when it answers with an error status or an invalid certificate;
   - `error` if the check was inconclusive, for example because the hostname did not resolve.
+- **`expected: fail` on `dns`, `postgres` and `postgres-grants` rules can report different results** ([#360](https://github.com/hardbyte/netchecks/issues/360)). They used to pass whenever the check did not succeed:
+  - `dns` passes if the lookup timed out, was refused, or the name does not exist. Other failures, such as `SERVFAIL` or a name without an `A` record, are now `error`. An answer that took more than 10 seconds is now `fail`.
+  - `postgres` passes if no connection could be made, or if the role lacks a privilege that the query needs (`SQLSTATE` 42501). Everything else is now `error`, including a hostname that does not resolve, a rejected login, a missing database, a mistyped table name, a statement timeout, and a write that `read-only` prevented. That last one hid roles that do have the privilege. Use `postgres-grants` to assert that a role can't connect to a database.
+  - `postgres-grants` is now `error` if the privileges couldn't be checked.
 - Rules with a custom `validate.pattern` keep their results, except that inconclusive checks are now `error` instead of `pass`. To keep asserting on a response such as a 404, add a pattern: `data['status-code'] in [200, 201]` reproduces the old behavior.
 - If you alert on failed PolicyReport results, alert on `error` as well.
 - Namespaces that block DNS should use an IP address in `expected: fail` rules. The compliance examples now do.
@@ -28,7 +32,6 @@
 - **`expected` must be `pass` or `fail`, and `type` must be a supported check.** A value such as `Fail` was silently treated as `pass`. An invalid rule now stops the run before any check is made, including rules in other assertions of the same configuration. That includes a pattern with a syntax error, a missing `host`, `url`, `dsn` or `query`, and an invalid `port`, which used to end the run halfway without any results.
 - **`expected: pass` on an `http` or `tcp` rule is now `error` if the check was inconclusive**, even though the pattern is true. `data.connected == false` used to pass for a hostname that doesn't resolve. If the pattern should decide, make its result depend on `data.outcome`, for example `data.outcome == 'blocked'`. This also affects patterns that match a DNS error or a read timeout in `data.error`, `data.exception` or `data['exception-type']`: add `&& data.outcome == 'inconclusive'` to those.
 - **The NetworkAssertion CRD now validates `spec.rules`.** At least one rule is required, each with a `name` and a supported `type`, and `expected` must be `pass`, `fail` or a template. Existing objects that break these rules stay in the cluster and still get status updates, but have to be corrected before they can be changed. Find them before upgrading, since GitOps tools will fail to sync them.
-- **Known limitation:** `dns` and `postgres` rules don't tell a blocked destination from an unrelated failure yet. With `expected: fail` they still pass for a DNS server failure or a wrong database password ([#360](https://github.com/hardbyte/netchecks/issues/360)).
 
 ### CLI
 
@@ -40,7 +43,7 @@
 - The documented DNS pattern `data['A'].contains('192.0.2.1')` never worked, because `contains` only applies to strings. The examples now use `'192.0.2.1' in data['A']`.
 - **JSON request bodies** for HTTP checks ([#352](https://github.com/hardbyte/netchecks/issues/352)): set `json` on an HTTP rule in the CLI configuration or a `NetworkAssertion`, or pass `--json` to `netcheck http`. Templates in the body keep their types, so numbers, booleans, nulls, objects and arrays are sent as such.
 - The request body, and the response headers, body and error details of a request that has one, are redacted from results unless redaction is disabled. Responses to requests without a body are reported as before.
-- `http` and `tcp` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.
+- `http`, `tcp`, `dns`, `postgres` and `postgres-grants` results include `data.outcome`: `reached`, `blocked` or `inconclusive`.
 - Results of `expected: fail` rules explain a `fail` or `error` in `message`, which the operator copies into the PolicyReport.
 - A validation pattern or template whose `parse_json`, `parse_yaml` or `b64decode` call fails no longer writes a warning to stderr. The warning could quote the input, and it mixed with the JSON results in the probe pod's log.
 - `--should-fail -v` no longer prints that a check worked when it failed as expected, and the reverse.

@@ -29,6 +29,17 @@ logger = logging.getLogger("netcheck.runner")
 RULE_TYPES = ("dns", "http", "tcp", "internal", "postgres", "postgres-grants")
 EXPECTED_VALUES = ("pass", "fail")
 
+_POSTGRES_TYPES = ("postgres", "postgres-grants")
+
+_DEFAULT_VALIDATION_RULES = {
+    "dns": DEFAULT_DNS_VALIDATION_RULE,
+    "http": DEFAULT_HTTP_VALIDATION_RULE,
+    "tcp": DEFAULT_TCP_VALIDATION_RULE,
+    "internal": "true",
+    "postgres": DEFAULT_POSTGRES_VALIDATION_RULE,
+    "postgres-grants": DEFAULT_POSTGRES_GRANTS_VALIDATION_RULE,
+}
+
 _REQUIRED_STRINGS = {
     "dns": ("host",),
     "http": ("url",),
@@ -287,24 +298,10 @@ def check_individual_assertion(
     if "name" in test_config:
         test_detail["name"] = test_config["name"]
 
-    uses_default_rule = validation_rule in (None, DEFAULT_HTTP_VALIDATION_RULE, DEFAULT_TCP_VALIDATION_RULE)
+    # The CLI passes the default rule explicitly
+    uses_default_rule = validation_rule in (None, _DEFAULT_VALIDATION_RULES[test_type])
     if validation_rule is None:
-        # use the default validation rule
-        match test_type:
-            case "http":
-                validation_rule = DEFAULT_HTTP_VALIDATION_RULE
-            case "dns":
-                validation_rule = DEFAULT_DNS_VALIDATION_RULE
-            case "tcp":
-                validation_rule = DEFAULT_TCP_VALIDATION_RULE
-            case "internal":
-                validation_rule = "true"
-            case "postgres":
-                validation_rule = DEFAULT_POSTGRES_VALIDATION_RULE
-            case "postgres-grants":
-                validation_rule = DEFAULT_POSTGRES_GRANTS_VALIDATION_RULE
-            case _:
-                raise NotImplementedError("Unknown check type")
+        validation_rule = _DEFAULT_VALIDATION_RULES[test_type]
     elif verbose:
         err_console.print("Using custom validation rule")
 
@@ -354,7 +351,7 @@ def check_individual_assertion(
     logger.info(f"Probe result: {test_detail}")
 
     if test_config.get("expected") == "fail":
-        status, message = _status_when_expected_to_fail(test_detail["data"], passed, uses_default_rule)
+        status, message = _status_when_expected_to_fail(test_type, test_detail["data"], passed, uses_default_rule)
         test_detail["status"] = status
         if message is not None:
             test_detail["message"] = message
@@ -371,13 +368,17 @@ def check_individual_assertion(
     return test_detail
 
 
-def _status_when_expected_to_fail(data: dict, passed: bool, uses_default_rule: bool) -> tuple[str, str | None]:
+def _status_when_expected_to_fail(
+    test_type: str, data: dict, passed: bool, uses_default_rule: bool
+) -> tuple[str, str | None]:
     """
     Decide the status of an `expected: fail` rule, with a message when the reason isn't obvious.
 
     Without a custom validation rule, `expected: fail` asserts that the destination is blocked, so
-    any response is a failure. A custom rule states what must not be true, so it is only inverted.
-    Probes that don't report an outcome (e.g. dns) are always inverted.
+    any response is a failure. The Postgres checks assert a denied query or absent violations instead,
+    which only a server that was reached can show.
+    A custom rule states what must not be true, so it is only inverted.
+    Probes that don't report an outcome (e.g. internal) are always inverted.
     """
     if passed:
         return "fail", None
@@ -386,9 +387,19 @@ def _status_when_expected_to_fail(data: dict, passed: bool, uses_default_rule: b
     if outcome == Outcome.inconclusive:
         # The text of an exception can quote the request, e.g. a header
         reason = data.get("exception-type") or data.get("error")
+        if "sqlstate" in data:
+            reason = f"{reason} (SQLSTATE {data['sqlstate']})"
+        # psycopg has no SQLSTATE for an error that the server reports while connecting
+        if "sqlstate" in data or (test_type in _POSTGRES_TYPES and "failed: FATAL:" in data.get("exception", "")):
+            return "error", f"Inconclusive, the server's error does not show whether access is denied: {reason}"
         return "error", f"Inconclusive, could not tell whether the destination is blocked: {reason}"
     if outcome == Outcome.reached and uses_default_rule:
-        detail = f"HTTP status {data['status-code']}" if "status-code" in data else data.get("exception-type")
+        if test_type in _POSTGRES_TYPES:
+            return "pass", None
+        if "status-code" in data:
+            detail = f"HTTP status {data['status-code']}"
+        else:
+            detail = data.get("response-code") or data.get("exception-type")
         return "fail", f"Expected the destination to be blocked, but it was reached: {detail}"
     return "pass", None
 
