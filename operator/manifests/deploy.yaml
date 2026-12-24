@@ -2761,6 +2761,6 @@ spec:
             - name: PROBE_IMAGE_PULL_POLICY
               value: "IfNotPresent"
             - name: PROBE_POD_CONFIG
-              value: "{\"activeDeadlineSeconds\":900,\"affinity\":{},\"imagePullSecrets\":[],\"nodeSelector\":{},\"podAnnotations\":{},\"podSecurityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]},\"readOnlyRootFilesystem\":true},\"startDelaySeconds\":5,\"tolerations\":[]}"
+              value: "{\"activeDeadlineSeconds\":900,\"affinity\":{},\"imagePullSecrets\":[],\"nodeSelector\":{},\"podAnnotations\":{},\"podSecurityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"recheckDelaySeconds\":10,\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]},\"readOnlyRootFilesystem\":true},\"startDelaySeconds\":5,\"tolerations\":[]}"
             - name: PROBE_RESOURCES
               value: "{\"requests\":{\"cpu\":\"20m\",\"memory\":\"64Mi\"}}"

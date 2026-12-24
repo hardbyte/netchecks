@@ -37,6 +37,7 @@
 
 - `netcheck run --exit-code` exits with code 3 if any rule has the status `fail` or `error`, or if there were no rules to run, for use in CI. Without it, the exit code is still 0 once all checks have run.
 - `netcheck run --start-delay SECONDS`, or `NETCHECK_START_DELAY`, waits before the first check.
+- `netcheck run --recheck-delay SECONDS`, or `NETCHECK_RECHECK_DELAY`, checks blocked `http` and `tcp` destinations again after the last check, and reports the second result.
 - Results explain in `message` why a validation pattern could not be evaluated. The message never quotes the data, which can contain secrets.
 - **Security:** an invalid request header, such as one from a Secret that ends with a newline, no longer appears in `data.exception`. The error quoted the header's value, so earlier versions wrote it to the probe pod's log and the PolicyReport. Messages now give the type of an exception rather than its text, and a pattern with a syntax error is no longer quoted.
 - The documented DNS pattern `data['A'].contains('192.0.2.1')` never worked, because `contains` only applies to strings. The examples now use `'192.0.2.1' in data['A']`.
@@ -55,6 +56,7 @@
 - A `NetworkAssertion` whose probe crashed now has the status reason `ProbeFailed` instead of staying `Progressing`. While the Job is being retried, the status message describes the last failure ([#42](https://github.com/hardbyte/netchecks/issues/42)).
 - `status.summary` no longer keeps counts from earlier runs, such as `{"pass": 1, "fail": 1}` for a single rule that went from passing to failing.
 - **Probes no longer race the network plugin.** Many plugins start a pod before they have applied its network policies, so a check could reach a destination that is blocked. Probes now wait before their first check.
+- **A blocked result needs two attempts.** Plugins can also be slow to apply the rules that allow a new pod's traffic, so access that is allowed could look blocked and an `expected: fail` rule could pass. Probes now check blocked `http` and `tcp` destinations again at the end of a run ([#368](https://github.com/hardbyte/netchecks/issues/368)).
 - **A scheduled probe that can't start no longer keeps an old `pass`.** Its pod stayed pending, and a new one was added on every run. A run is now stopped at a deadline and reported as `error`, and runs of the same assertion don't overlap.
 - Results are no longer presented as current if the assertion can't run, for example because of an invalid spec, a name conflict or a missing workload. The PolicyReport then has an `error` for every rule, and `status.summary` is removed.
 - A probe that doesn't report exactly one result per rule is an `error`.
@@ -78,7 +80,7 @@
 ### Helm Chart
 
 - `probeConfig.imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity` are passed to the operator. They had no effect before.
-- New values `probeConfig.startDelaySeconds` (5) and `probeConfig.activeDeadlineSeconds` (900).
+- New values `probeConfig.startDelaySeconds` (5), `probeConfig.recheckDelaySeconds` (10) and `probeConfig.activeDeadlineSeconds` (900).
 - New value `operator.rbac.deletePods` (off by default) for clusters with the `OwnerReferencesPermissionEnforcement` admission plugin, such as OpenShift. Turn it on if you use `spec.workloadRef` with workloads that have a PodDisruptionBudget.
 - `probeConfig.resources` has small default requests. A HorizontalPodAutoscaler stops working if a pod that it selects has none.
 - The operator's ClusterRole can `get` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.

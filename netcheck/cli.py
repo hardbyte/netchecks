@@ -90,6 +90,14 @@ def run(
         metavar="SECONDS",
         help="Wait before the first check, so that network policies can take effect on a new pod",
     ),
+    recheck_delay: int = typer.Option(
+        0,
+        "--recheck-delay",
+        envvar="NETCHECK_RECHECK_DELAY",
+        min=0,
+        metavar="SECONDS",
+        help="Check blocked destinations again this long after the last check, in case access was still being set up",
+    ),
     exit_code: bool = typer.Option(
         False,
         "--exit-code",
@@ -106,7 +114,7 @@ def run(
 
     # TODO: Validate the config format once stable
     try:
-        overall_results = run_from_config(data, err_console, verbose, disable_redaction, start_delay)
+        overall_results = run_from_config(data, err_console, verbose, disable_redaction, start_delay, recheck_delay)
     except NetcheckConfigError as e:
         exit_for_config_error(e)
 

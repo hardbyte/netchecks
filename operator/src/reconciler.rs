@@ -1001,13 +1001,21 @@ fn build_job_spec(
         security_context: Some(config.probe_pod.security_context.clone()),
         // Network plugins often start a pod before they have applied its network
         // policies, so a check made right away could reach a destination that is
-        // blocked a moment later. This is an environment variable rather than an
-        // argument because older probe images would reject the argument.
-        env: Some(vec![EnvVar {
-            name: "NETCHECK_START_DELAY".to_string(),
-            value: Some(config.probe_pod.start_delay_seconds.to_string()),
-            ..Default::default()
-        }]),
+        // blocked a moment later. They can also be slow to apply the rules that
+        // allow access, so blocked checks are repeated. These are environment
+        // variables because older probe images would reject unknown arguments.
+        env: Some(vec![
+            EnvVar {
+                name: "NETCHECK_START_DELAY".to_string(),
+                value: Some(config.probe_pod.start_delay_seconds.to_string()),
+                ..Default::default()
+            },
+            EnvVar {
+                name: "NETCHECK_RECHECK_DELAY".to_string(),
+                value: Some(config.probe_pod.recheck_delay_seconds.to_string()),
+                ..Default::default()
+            },
+        ]),
         ..Default::default()
     };
 
@@ -2187,17 +2195,27 @@ mod tests {
     }
 
     #[test]
-    fn runs_are_limited_in_time_and_start_after_a_delay() {
+    fn runs_are_limited_in_time_and_give_policies_time_to_apply() {
         let na = test_network_assertion("test", vec![simple_http_rule()]);
         let mut config = test_config();
         config.probe_pod.active_deadline_seconds = 60.try_into().unwrap();
         config.probe_pod.start_delay_seconds = 7;
+        config.probe_pod.recheck_delay_seconds = 9;
         let job_spec = build_job_spec(&na, &config, None).unwrap();
         assert_eq!(job_spec.active_deadline_seconds, Some(60));
         let container = &job_spec.template.spec.as_ref().unwrap().containers[0];
-        let env = &container.env.as_ref().unwrap()[0];
-        assert_eq!(env.name, "NETCHECK_START_DELAY");
-        assert_eq!(env.value.as_deref(), Some("7"));
+        let env: Vec<_> = container.env.iter().flatten().collect();
+        let env: Vec<_> = env
+            .iter()
+            .map(|env| (env.name.as_str(), env.value.as_deref()))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("NETCHECK_START_DELAY", Some("7")),
+                ("NETCHECK_RECHECK_DELAY", Some("9")),
+            ]
+        );
 
         let cron_job = build_cron_job(&na, job_spec, "@hourly").unwrap();
         assert_eq!(cron_job.spec.concurrency_policy.as_deref(), Some("Forbid"));

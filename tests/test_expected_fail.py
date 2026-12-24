@@ -405,3 +405,75 @@ def test_postgres_grants_violation_still_passes(monkeypatch):
     result = run_rule(type="postgres-grants", dsn="postgresql://", rules=[{"name": "r"}])
     assert result["data"]["outcome"] == "reached"
     assert result["status"] == "pass"
+
+
+@pytest.fixture
+def attempts(monkeypatch):
+    """Let each tcp check take its outcome from a list, and record the waits in between."""
+    outcomes, events = [], []
+
+    def check(host, port, **kwargs):
+        outcome = outcomes.pop(0)
+        events.append(host)
+        data = {"connected": outcome == "reached", "outcome": outcome, "error": None}
+        return {"spec": {"type": "tcp", "host": host, "port": port}, "data": data}
+
+    monkeypatch.setattr("netcheck.runner.tcp_check", check)
+    monkeypatch.setattr("netcheck.runner.time.sleep", events.append)
+    return outcomes, events
+
+
+def run_rules(rules, **kwargs):
+    rules = [{"name": rule["host"], "type": "tcp", "port": 1, **rule} for rule in rules]
+    config = {"assertions": [{"name": "test", "rules": rules}]}
+    return run_from_config(config, err_console=None, **kwargs)["assertions"][0]["results"]
+
+
+@pytest.mark.parametrize(
+    "second,status", [("blocked", "pass"), ("reached", "fail"), ("inconclusive", "error")], ids=lambda value: value
+)
+def test_second_attempt_decides_whether_a_destination_is_blocked(attempts, second, status):
+    outcomes, events = attempts
+    outcomes += ["blocked", second]
+    [result] = run_rules([{"host": "a", "expected": "fail"}], recheck_delay=9)
+    assert events == ["a", 9, "a"]
+    assert (result["status"], result["data"]["outcome"], result["data"]["attempts"]) == (status, second, 2)
+
+
+def test_only_checks_that_passed_because_they_were_blocked_are_repeated(attempts):
+    outcomes, events = attempts
+    outcomes += ["blocked", "reached", "blocked", "blocked", "blocked", "reached"]
+    results = run_rules(
+        [
+            {"host": "should-be-reached"},
+            {"host": "reached", "expected": "fail"},
+            {"host": "blocked", "expected": "fail"},
+            {"host": "pattern", "validate": {"pattern": "data.outcome == 'blocked'"}},
+        ],
+        recheck_delay=9,
+    )
+    assert events == ["should-be-reached", "reached", "blocked", "pattern", 9, "blocked", "pattern"]
+    assert [result["name"] for result in results] == ["should-be-reached", "reached", "blocked", "pattern"]
+    assert [result["status"] for result in results] == ["fail", "fail", "pass", "fail"]
+
+
+def test_checks_are_not_repeated_by_default(attempts):
+    outcomes, events = attempts
+    outcomes += ["blocked"]
+    [result] = run_rules([{"host": "a", "expected": "fail"}])
+    assert events == ["a"]
+    assert "attempts" not in result["data"]
+
+
+def test_access_that_is_set_up_late_is_not_blocked(tmp_path):
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        rule = {"name": "late", "type": "tcp", "host": "127.0.0.1", "port": server.getsockname()[1], "expected": "fail"}
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps({"assertions": [{"name": "test", "rules": [rule]}]}))
+        timer = threading.Timer(0.5, server.listen)
+        timer.start()
+        result = runner.invoke(app, ["run", "--config", str(config)], env={"NETCHECK_RECHECK_DELAY": "2"})
+        timer.join()
+    [result] = json.loads(result.stdout)["assertions"][0]["results"]
+    assert result["status"] == "fail"
