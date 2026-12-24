@@ -251,6 +251,24 @@ def test_access_that_is_allowed_late_is_not_blocked(netchecks, k8s_namespace):
     kubectl("delete --timeout=60s -f -", [workload, *db])
 
 
+def test_finished_probes_lose_their_labels_without_a_report(netchecks, k8s_namespace):
+    other_report = {
+        "apiVersion": "wgpolicyk8s.io/v1alpha2",
+        "kind": "ClusterPolicyReport",
+        "metadata": {"name": "taken"},
+    }
+    kubectl("apply -f -", [other_report, deployment(k8s_namespace, "orders")])
+    kubectl("apply -f -", network_matrix("taken", [source(k8s_namespace, "orders")], [API_SERVER]))
+    wait_for_ready("taken", "False", "ReportFailed")
+
+    def labels_are_reset():
+        pods = json.loads(kubectl(f"get pods -n {k8s_namespace} -l netchecks.io/matrix=taken -o json"))["items"]
+        return pods and all("app" not in pod["metadata"]["labels"] for pod in pods)
+
+    wait_until(labels_are_reset, "the labels of the workload to be removed")
+    kubectl("delete --timeout=60s networkmatrix/taken clusterpolicyreport/taken")
+
+
 def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):
     workload = deployment(k8s_namespace, "client")
     kubectl("apply -f -", workload)

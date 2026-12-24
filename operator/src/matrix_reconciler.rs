@@ -159,35 +159,40 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
         Vec::new()
     };
 
-    if let Some(round) = status.current_round.clone() {
-        let results = advance_round(ctx, &matrix, &round, &jobs, &pods).await?;
-        if let Some(results) = results {
-            let cells = judge(&matrix.spec, &results);
-            let summary = Summary::of(&cells);
-            let generation = matrix.meta().generation;
-            if let Err(err) = write_report(ctx, &matrix, &uid, &round, &cells, &summary).await {
-                let ready = condition("Ready", "False", "ReportFailed", err.to_string());
-                set_condition(&mut status, ready, generation, now);
-                write_status(&matrices, &mut matrix, status).await?;
-                return Err(err);
-            }
-            for condition in judge_conditions(&matrix.spec, &results, &cells) {
-                set_condition(&mut status, condition, generation, now);
-            }
-            let missing = missing_workloads(ctx, &matrix.spec).await;
-            set_condition(&mut status, sources_complete(missing), generation, now);
-            tracing::info!(name, ?summary, "finished a round");
-            status.summary = Some(summary);
-            status.current_round = None;
-            status.last_round = Some(Round {
-                completion_time: Some(now),
-                ..round
-            });
-            write_status(&matrices, &mut matrix, status.clone()).await?;
+    let results = match &status.current_round {
+        Some(round) => advance_round(ctx, &matrix, round, &jobs, &pods).await?,
+        None => None,
+    };
+    // This can cause a pod to be deleted, so the results have to be recorded on the
+    // Jobs before. It doesn't wait for the report, which may never be written.
+    let reset = reset_labels(ctx, name, &jobs, &pods).await;
+
+    if let (Some(round), Some(results)) = (status.current_round.clone(), results) {
+        let cells = judge(&matrix.spec, &results);
+        let summary = Summary::of(&cells);
+        let generation = matrix.meta().generation;
+        if let Err(err) = write_report(ctx, &matrix, &uid, &round, &cells, &summary).await {
+            let ready = condition("Ready", "False", "ReportFailed", err.to_string());
+            set_condition(&mut status, ready, generation, now);
+            write_status(&matrices, &mut matrix, status).await?;
+            return Err(err);
         }
+        for condition in judge_conditions(&matrix.spec, &results, &cells) {
+            set_condition(&mut status, condition, generation, now);
+        }
+        let missing = missing_workloads(ctx, &matrix.spec).await;
+        set_condition(&mut status, sources_complete(missing), generation, now);
+        tracing::info!(name, ?summary, "finished a round");
+        status.summary = Some(summary);
+        status.current_round = None;
+        status.last_round = Some(Round {
+            completion_time: Some(now),
+            ..round
+        });
+        write_status(&matrices, &mut matrix, status.clone()).await?;
     }
 
-    if let Err(err) = reset_labels(ctx, name, &jobs, &pods).await {
+    if let Err(err) = reset {
         tracing::warn!(%err, "failed to reset the labels of finished probe pods, will retry");
         return Ok(Action::requeue(Duration::from_secs(30)));
     }
