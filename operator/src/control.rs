@@ -218,12 +218,12 @@ fn find_problem(
 ) -> Result<(), String> {
     let evidence = &mut verdict.evidence;
     let name = &control.assertion;
-    let rule = only(
-        target
-            .spec
-            .rules
+    let rules = &target.spec.rules;
+    let (position, rule) = only(
+        rules
             .iter()
-            .filter(|rule| rule.name == control.rule),
+            .enumerate()
+            .filter(|(_, rule)| rule.name == control.rule),
     )
     .map_err(|count| format!("{name} has {count} rules named \"{}\"", control.rule))?;
     if text_field(rule, "expected") == Some("fail") {
@@ -238,14 +238,13 @@ fn find_problem(
         .filter(|report| is_controlled_by(&report.metadata, &target.uid().unwrap_or_default()))
         .filter(|report| report.annotations().get(SPEC_GENERATION_ANNOTATION) == Some(&generation))
         .ok_or_else(|| format!("{name} has no results for its current spec yet"))?;
-    let entry = only(
-        report.data["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry["policy"] == control.rule.as_str()),
-    )
-    .map_err(|count| format!("the PolicyReport of {name} has {count} results for the rule"))?;
+    // A report has one result per rule, in the same order. The names can differ,
+    // because the probe fills in any templates in them.
+    let entry = report.data["results"]
+        .as_array()
+        .filter(|entries| entries.len() == rules.len())
+        .and_then(|entries| entries.get(position))
+        .ok_or_else(|| format!("the PolicyReport of {name} doesn't have one result per rule"))?;
 
     evidence.insert("specGeneration".into(), json!(generation));
     evidence.insert("result".into(), entry["result"].clone());
@@ -690,16 +689,26 @@ mod tests {
         }
 
         fn check(&self) -> Verdict {
+            self.check_against(json!([{"policy": "unrelated", "result": "fail"}, self.entry]))
+        }
+
+        fn check_against(&self, results: Value) -> Verdict {
             let report = serde_json::from_value(json!({
                 "metadata": self.report_metadata,
-                "results": [self.entry, {"policy": "unrelated", "result": "fail"}],
+                "results": results,
             }))
             .unwrap();
             check_control(
                 &serde_json::from_value(self.control.clone()).unwrap(),
                 "ns",
                 &self.result,
-                &assertion("up", json!([self.rule])),
+                &assertion(
+                    "up",
+                    json!([
+                        {"name": "unrelated", "type": "dns", "host": "db.prod"},
+                        self.rule,
+                    ]),
+                ),
                 Some(&report),
             )
         }
@@ -772,9 +781,19 @@ mod tests {
         case.report_metadata["ownerReferences"][0]["uid"] = json!("other");
         case.assert_problem("current spec");
 
+        let case = Case::new();
+        for results in [json!([]), json!([case.entry]), json!(null)] {
+            let problem = case.check_against(results).problem.unwrap();
+            assert!(problem.contains("one result per rule"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn control_rule_can_have_a_templated_name() {
         let mut case = Case::new();
-        case.entry["policy"] = json!("other");
-        case.assert_problem("0 results");
+        case.control["rule"] = json!("{{ 'db' }}");
+        case.rule["name"] = json!("{{ 'db' }}");
+        assert_eq!(case.check().problem, None);
     }
 
     #[test]
