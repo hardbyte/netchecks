@@ -100,14 +100,25 @@ probeConfig:
     # Overrides the image tag whose default is the chart appVersion.
     tag: ""
 
-  # Default resources for created probes
-  resources: {}
+  # Default resources for created probes. Keep the requests: a probe can have the
+  # labels of a workload, and a HorizontalPodAutoscaler stops working if a pod that
+  # it selects has none.
+  resources:
+    requests:
+      cpu: "20m"
+      memory: "64Mi"
 #    limits:
 #      cpu: "100m"
 #      memory: "128Mi"
-#    requests:
-#      cpu: "20m"
-#      memory: "64Mi"
+
+  # How long a run of a probe can take, including retries. After that it is stopped
+  # and its rules are reported as `error`, for example if the pod can't start.
+  activeDeadlineSeconds: 900
+
+  # How long a probe waits before its first check. Network plugins often start a pod
+  # a moment before they apply its network policies, and a check in between would
+  # give the wrong result.
+  startDelaySeconds: 5
 
   # The settings below apply to every probe pod. A NetworkAssertion can override
   # annotations, nodeSelector, tolerations and affinity in `spec.template`, but
@@ -118,7 +129,8 @@ probeConfig:
   imagePullSecrets: []
 
   # The defaults meet the `restricted` Pod Security Standard. To remove one of
-  # them, set it to null.
+  # them, such as `securityContext.readOnlyRootFilesystem`, set it to null. Setting
+  # `podSecurityContext` or `securityContext` itself to null restores its defaults.
   podSecurityContext:
     runAsNonRoot: true
     seccompProfile:

@@ -1,3 +1,5 @@
+import time
+
 from .helpers import get, kubectl, network_assertion, tcp_rule, wait_for_reason, wait_until
 
 GENERATION = "netchecks.io/spec-generation"
@@ -92,8 +94,8 @@ def test_report_of_an_edited_assertion_is_tied_to_its_spec(netchecks, k8s_namesp
     generation = report()["metadata"]["annotations"][GENERATION]
     assert generation == str(get(k8s_namespace, f"networkassertion/{name}")["metadata"]["generation"])
 
-    pods = get(k8s_namespace, f"pods -l netchecks.io/assertion={name}")["items"]
-    assert [pod["metadata"]["labels"]["app.kubernetes.io/name"] for pod in pods] == ["my-app"]
+    pod_template = get(k8s_namespace, f"job/{name}-one")["spec"]["template"]
+    assert pod_template["metadata"]["labels"]["app.kubernetes.io/name"] == "my-app"
 
     apply("second")
     status = wait_for_reason(k8s_namespace, name, "Progressing")
@@ -110,3 +112,48 @@ def test_report_of_an_edited_assertion_is_tied_to_its_spec(netchecks, k8s_namesp
     wait_until(
         lambda: kubectl(f"get cronjob/{name} -n {k8s_namespace} --ignore-not-found") == "", "the CronJob to be deleted"
     )
+
+
+def test_updates_only_change_what_the_operator_sets(netchecks, k8s_namespace):
+    name = "tuned"
+
+    def apply(**template_spec):
+        template = {"spec": template_spec}
+        kubectl(
+            "apply -f -",
+            network_assertion(k8s_namespace, name, [tcp_rule()], schedule="0 0 1 1 *", template=template),
+        )
+        return wait_for_reason(k8s_namespace, name, "Progressing")
+
+    def cron_job():
+        return get(k8s_namespace, f"cronjob/{name}")
+
+    def pod_spec():
+        return cron_job()["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+
+    apply(nodeSelector={"kubernetes.io/os": "linux"}, serviceAccountName="default")
+    assert pod_spec()["nodeSelector"] == {"kubernetes.io/os": "linux"}
+    assert cron_job()["spec"]["concurrencyPolicy"] == "Forbid"
+
+    # Someone suspends the CronJob and adds an annotation
+    kubectl(f'patch cronjob/{name} -n {k8s_namespace} -p \'{{"spec": {{"suspend": true}}}}\'')
+    kubectl(f"annotate cronjob/{name} -n {k8s_namespace} example.com/note=kept")
+
+    # A setting that is removed from the assertion is removed from the CronJob
+    apply(serviceAccountName="default")
+    assert "nodeSelector" not in pod_spec()
+    assert cron_job()["spec"]["suspend"] is True
+    assert cron_job()["metadata"]["annotations"]["example.com/note"] == "kept"
+
+    # Reconciling again changes nothing
+    kubectl(f"create job {name}-run -n {k8s_namespace} --from=cronjob/{name}")
+    wait_for_reason(k8s_namespace, name, "ProbeComplete")
+    time.sleep(3)
+    kinds = ("cronjob", "configmap", "policyreport")
+    versions = [get(k8s_namespace, f"{kind}/{name}")["metadata"]["resourceVersion"] for kind in kinds]
+    for i in range(3):
+        kubectl(f"annotate networkassertion/{name} -n {k8s_namespace} --overwrite reconcile-at={i}")
+        time.sleep(1)
+    assert versions == [get(k8s_namespace, f"{kind}/{name}")["metadata"]["resourceVersion"] for kind in kinds]
+
+    kubectl(f"delete networkassertion/{name} -n {k8s_namespace} --timeout=30s")

@@ -7,8 +7,8 @@
 
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{FieldsV1, ManagedFieldsEntry, ObjectMeta};
-use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::{Api, DeleteParams, PostParams, Preconditions};
 use kube::{Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -39,11 +39,14 @@ pub fn jobs_controlled_by(jobs: Vec<Job>, uids: &[String]) -> Vec<Job> {
         .collect()
 }
 
-/// Keep the Pods controlled by this Job.
-pub fn pods_controlled_by(pods: Vec<Pod>, job: &Job) -> Vec<Pod> {
+/// Keep the Pods of this Job.
+///
+/// A finished pod can have the Job as an owner that isn't its controller anymore,
+/// see [`crate::finished_pods`].
+pub fn pods_of_job(pods: Vec<Pod>, job: &Job) -> Vec<Pod> {
     let uid = job.uid().unwrap_or_default();
     pods.into_iter()
-        .filter(|pod| is_controlled_by(&pod.metadata, &uid))
+        .filter(|pod| pod.owner_references().iter().any(|owner| owner.uid == uid))
         .collect()
 }
 
@@ -74,11 +77,7 @@ pub async fn create_owned<K>(
 where
     K: Resource + Clone + DeserializeOwned + Serialize + std::fmt::Debug,
 {
-    let params = PostParams {
-        field_manager: Some(FIELD_MANAGER.to_string()),
-        ..Default::default()
-    };
-    match api.create(&params, desired).await {
+    match api.create(&post_params(), desired).await {
         Err(kube::Error::Api(err)) if err.reason == "AlreadyExists" => {
             Err(name_conflict(kind, &desired.name_any()))
         }
@@ -86,37 +85,54 @@ where
     }
 }
 
-/// Create the object, or update `existing`, which must come from [`get_owned`].
-pub async fn apply_owned<K>(
+/// How often to retry an update that collides with someone else's.
+const UPDATE_ATTEMPTS: usize = 5;
+
+/// Create the object, or update the one that exists.
+///
+/// The labels and annotations of `desired` are added to an existing object, and
+/// `update` changes the rest. Everything it leaves alone keeps its value, such as
+/// a CronJob that someone suspended.
+pub async fn write_owned<K>(
     api: &Api<K>,
     kind: &'static str,
-    mut desired: K,
-    existing: Option<&K>,
+    owner_uid: &str,
+    desired: &K,
+    update: impl Fn(&mut K),
 ) -> Result<K, ReconcileError>
 where
     K: Resource + Clone + DeserializeOwned + Serialize + std::fmt::Debug,
 {
-    let Some(existing) = existing else {
-        return create_owned(api, kind, &desired).await;
-    };
     let name = desired.name_any();
+    let mut attempt = 1;
+    loop {
+        let Some(mut object) = get_owned(api, kind, &name, owner_uid).await? else {
+            return create_owned(api, kind, desired).await;
+        };
+        object.labels_mut().extend(desired.labels().clone());
+        object
+            .annotations_mut()
+            .extend(desired.annotations().clone());
+        update(&mut object);
 
-    if let Some(managed_fields) = claim_created_fields(existing.managed_fields()) {
-        let patch = serde_json::json!({"metadata": {
-            "uid": existing.uid(),
-            "resourceVersion": existing.resource_version(),
-            "managedFields": managed_fields,
-        }});
-        api.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
-            .await?;
+        // The object still has the UID and resource version it was fetched with,
+        // so this can't change one that was edited or replaced since.
+        match api.replace(&name, &post_params(), &object).await {
+            Err(kube::Error::Api(err))
+                if matches!(err.code, 404 | 409) && attempt < UPDATE_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            result => return Ok(result?),
+        }
     }
+}
 
-    // With the UID set, the API server rejects the patch if the object was
-    // deleted or replaced since it was fetched, instead of creating it or
-    // overwriting its replacement.
-    desired.meta_mut().uid = existing.uid();
-    let params = PatchParams::apply(FIELD_MANAGER).force();
-    Ok(api.patch(&name, &params, &Patch::Apply(&desired)).await?)
+fn post_params() -> PostParams {
+    PostParams {
+        field_manager: Some(FIELD_MANAGER.to_string()),
+        ..Default::default()
+    }
 }
 
 /// Delete an object returned by [`get_owned`], along with its dependents.
@@ -143,57 +159,6 @@ fn name_conflict(kind: &'static str, name: &str) -> ReconcileError {
     ReconcileError::NameConflict {
         kind,
         name: name.to_string(),
-    }
-}
-
-/// Make server-side apply own the fields the operator set when it created an object.
-///
-/// Apply only removes a field if no other manager entry owns it, and a create
-/// is recorded as a separate entry. Without this, a field set at creation could
-/// never be removed again. Returns `None` if there is nothing to change.
-fn claim_created_fields(entries: &[ManagedFieldsEntry]) -> Option<Vec<ManagedFieldsEntry>> {
-    let is_ours = |entry: &ManagedFieldsEntry, operation: &str| {
-        entry.manager.as_deref() == Some(FIELD_MANAGER)
-            && entry.operation.as_deref() == Some(operation)
-            && entry.subresource.as_deref().unwrap_or_default().is_empty()
-    };
-    let (created, mut rest): (Vec<_>, Vec<_>) = entries
-        .iter()
-        .cloned()
-        .partition(|entry| is_ours(entry, "Update"));
-    let mut created = created.into_iter();
-    let first = created.next()?;
-
-    let mut applied = match rest.iter().position(|entry| is_ours(entry, "Apply")) {
-        Some(index) => {
-            let mut applied = rest.remove(index);
-            merge_fields(&mut applied.fields_v1, first.fields_v1);
-            applied
-        }
-        None => ManagedFieldsEntry {
-            operation: Some("Apply".to_string()),
-            ..first
-        },
-    };
-    for entry in created {
-        merge_fields(&mut applied.fields_v1, entry.fields_v1);
-    }
-    rest.push(applied);
-    Some(rest)
-}
-
-fn merge_fields(into: &mut Option<FieldsV1>, from: Option<FieldsV1>) {
-    fn merge(into: &mut serde_json::Value, from: serde_json::Value) {
-        if let (Some(into), serde_json::Value::Object(from)) = (into.as_object_mut(), from) {
-            for (key, value) in from {
-                merge(into.entry(key).or_insert(serde_json::json!({})), value);
-            }
-        }
-    }
-    match (into.as_mut(), from) {
-        (Some(into), Some(from)) => merge(&mut into.0, from.0),
-        (None, from) => *into = from,
-        (Some(_), None) => {}
     }
 }
 
@@ -236,56 +201,5 @@ mod tests {
         ];
         let kept = jobs_controlled_by(jobs, &["assertion".to_string(), "cronjob".to_string()]);
         assert_eq!(kept.len(), 2);
-    }
-
-    fn entry(manager: &str, operation: &str, fields: serde_json::Value) -> ManagedFieldsEntry {
-        ManagedFieldsEntry {
-            manager: Some(manager.to_string()),
-            operation: Some(operation.to_string()),
-            fields_v1: Some(FieldsV1(fields)),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn created_fields_become_applied_fields() {
-        let entries = [
-            entry("someone", "Update", serde_json::json!({"f:other": {}})),
-            entry(FIELD_MANAGER, "Update", serde_json::json!({"f:data": {}})),
-        ];
-        let claimed = claim_created_fields(&entries).unwrap();
-        assert_eq!(claimed[0], entries[0]);
-        assert_eq!(claimed[1].operation.as_deref(), Some("Apply"));
-        assert_eq!(claimed[1].fields_v1, entries[1].fields_v1);
-        assert_eq!(claim_created_fields(&claimed), None);
-    }
-
-    #[test]
-    fn created_fields_merge_into_an_existing_apply_entry() {
-        let entries = [
-            entry(
-                FIELD_MANAGER,
-                "Apply",
-                serde_json::json!({"f:a": {"f:x": {}}}),
-            ),
-            entry(
-                FIELD_MANAGER,
-                "Update",
-                serde_json::json!({"f:a": {"f:y": {}}, "f:b": {}}),
-            ),
-        ];
-        let claimed = claim_created_fields(&entries).unwrap();
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(
-            claimed[0].fields_v1.as_ref().unwrap().0,
-            serde_json::json!({"f:a": {"f:x": {}, "f:y": {}}, "f:b": {}})
-        );
-    }
-
-    #[test]
-    fn status_written_by_the_operator_is_left_alone() {
-        let mut status = entry(FIELD_MANAGER, "Update", serde_json::json!({"f:status": {}}));
-        status.subresource = Some("status".to_string());
-        assert_eq!(claim_created_fields(&[status]), None);
     }
 }

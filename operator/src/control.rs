@@ -6,10 +6,12 @@
 //! rule passed at about the same time.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
+use k8s_openapi::api::core::v1::{HostAlias, PodDNSConfig, PodSpec};
 use kube::api::DynamicObject;
 use kube::ResourceExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::crd::{is_object_name, NetworkAssertion, Rule};
@@ -121,6 +123,9 @@ pub fn allows_control_from(na: &NetworkAssertion, namespace: &str) -> bool {
 pub struct Verdict {
     /// Why the control doesn't show that the destination is up.
     pub problem: Option<String>,
+    /// When the control failed to reach the same destination, if it did so within
+    /// `maxAgeSeconds` of the blocked result.
+    failed_at: Option<i64>,
     /// Details for the PolicyReport.
     evidence: Map<String, Value>,
 }
@@ -134,6 +139,7 @@ impl Verdict {
         });
         Self {
             problem: None,
+            failed_at: None,
             evidence: evidence.as_object().cloned().unwrap_or_default(),
         }
     }
@@ -143,6 +149,30 @@ impl Verdict {
         Self {
             problem: Some(problem),
             ..Self::new(control, own_namespace)
+        }
+    }
+
+    /// Keep relying on evidence that was accepted earlier for the same result.
+    ///
+    /// The control may have run again since, too long after a result that isn't
+    /// refreshed, but what it showed at the time still holds. That changes if the
+    /// control has failed since then while it still says something about the result:
+    /// the destination may have been down all along.
+    pub fn or_earlier(self, earlier: Option<Map<String, Value>>) -> Self {
+        let Some(earlier) = earlier.filter(|_| self.problem.is_some()) else {
+            return self;
+        };
+        let accepted_at = earlier
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_time);
+        if self.failed_at.is_some() && self.failed_at > accepted_at {
+            return self;
+        }
+        Self {
+            problem: None,
+            failed_at: None,
+            evidence: earlier,
         }
     }
 
@@ -173,15 +203,8 @@ pub fn check_control(
     report: Option<&DynamicObject>,
 ) -> Verdict {
     let mut verdict = Verdict::new(control, own_namespace);
-    verdict.problem = find_problem(
-        control,
-        own_namespace,
-        result,
-        target,
-        report,
-        &mut verdict.evidence,
-    )
-    .err();
+    verdict.problem =
+        find_problem(control, own_namespace, result, target, report, &mut verdict).err();
     verdict
 }
 
@@ -191,8 +214,9 @@ fn find_problem(
     result: &Value,
     target: &NetworkAssertion,
     report: Option<&DynamicObject>,
-    evidence: &mut Map<String, Value>,
+    verdict: &mut Verdict,
 ) -> Result<(), String> {
+    let evidence = &mut verdict.evidence;
     let name = &control.assertion;
     let rule = only(
         target
@@ -236,9 +260,15 @@ fn find_problem(
     // The probe's output has the destination with any templates filled in. The
     // same template can stand for something else in another assertion.
     let own_destination = Destination::from_spec(&result["spec"])?;
-    let destination = Destination::from_spec(&embedded_json(&entry["properties"]["spec"]))?;
+    let control_result = entry["result"].as_str().unwrap_or("unknown");
+    let destination = Destination::from_spec(&embedded_json(&entry["properties"]["spec"]))
+        // A probe that crashed doesn't report where it would have connected to.
+        .map_err(|err| match control_result {
+            "pass" => err,
+            other => format!("the control's result is `{other}`"),
+        })?;
     evidence.insert("destination".into(), json!(destination.to_string()));
-    if own_destination != destination {
+    if !own_destination.is_same(&destination) {
         return Err(format!(
             "the control checks {destination}, but this rule checks {own_destination}"
         ));
@@ -247,22 +277,33 @@ fn find_problem(
         .namespace
         .as_deref()
         .is_none_or(|namespace| namespace == own_namespace);
-    destination.check_shared(same_namespace)?;
-
-    if entry["result"] != "pass" {
-        return Err(format!(
-            "the control's result is `{}`",
-            entry["result"].as_str().unwrap_or("unknown")
-        ));
-    }
-    // A custom validation pattern can pass without reaching the destination.
-    if embedded_json(&entry["properties"]["data"])["outcome"] != "reached" {
-        return Err("the control passed without recording that it reached the destination".into());
+    let resolutions = [
+        NameResolution::from_value(&result[NAME_RESOLUTION_PROPERTY])?,
+        NameResolution::from_value(&embedded_json(
+            &entry["properties"][NAME_RESOLUTION_PROPERTY],
+        ))?,
+    ];
+    for destination in [&own_destination, &destination] {
+        destination.check_shared(same_namespace, &resolutions)?;
     }
 
     let own_time = finished_at(result).ok_or("this result has no timestamp")?;
-    let control_time = checked_at.ok_or("the control's result has no timestamp")?;
-    let apart = own_time.abs_diff(control_time);
+    let apart = checked_at.map(|control_time| own_time.abs_diff(control_time));
+    // A custom validation pattern can pass without reaching the destination.
+    let reached = embedded_json(&entry["properties"]["data"])["outcome"] == "reached";
+    if control_result != "pass" || !reached {
+        verdict.failed_at = checked_at.filter(|_| apart <= Some(control.max_age_seconds));
+        return Err(match control_result {
+            "pass" => {
+                "the control passed without recording that it reached the destination".to_string()
+            }
+            other => format!("the control's result is `{other}`"),
+        });
+    }
+
+    let (control_time, apart) = checked_at
+        .zip(apart)
+        .ok_or("the control's result has no timestamp")?;
     if apart > control.max_age_seconds {
         return Err(format!(
             "the control ran {apart} seconds {} this check, and maxAgeSeconds is {}",
@@ -296,22 +337,39 @@ fn embedded_json(property: &Value) -> Value {
 
 /// When a result in the probe's output was recorded, in seconds since the epoch.
 fn finished_at(result: &Value) -> Option<i64> {
-    let time = result["data"]["endTimestamp"].as_str()?;
+    parse_time(result["data"]["endTimestamp"].as_str()?)
+}
+
+fn parse_time(time: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(time)
         .ok()
         .map(|time| time.timestamp())
 }
 
+/// How soon to look at a control again after judging a result.
+///
+/// A control is another assertion, which doesn't trigger a reconcile of this one
+/// when it gets a result.
+pub fn recheck_after(control: &Control, result: &Value, now: i64) -> Option<Duration> {
+    if result["control"]["satisfied"] != true {
+        return Some(Duration::from_secs(60));
+    }
+    // Until then, a failure of the control still counts against the result.
+    let expired = finished_at(result)
+        .is_none_or(|time| now.saturating_sub(time) > control.max_age_seconds as i64);
+    (!expired).then_some(Duration::from_secs(300))
+}
+
 /// Evidence for this same result that an earlier reconcile already accepted.
 ///
-/// The control may have run again since then, too long after a result that
-/// isn't refreshed, but what it showed at the time still holds.
+/// `policy` is what the PolicyReport calls the rule, which has any templates in
+/// the rule's name filled in.
 pub fn accepted_earlier(
     result: &Value,
-    rule_name: &str,
+    policy: &Value,
     generation: &str,
     own_report: Option<&DynamicObject>,
-) -> Option<Value> {
+) -> Option<Map<String, Value>> {
     let report = own_report?;
     if report.annotations().get(SPEC_GENERATION_ANNOTATION)? != generation {
         return None;
@@ -321,76 +379,179 @@ pub fn accepted_earlier(
         report.data["results"]
             .as_array()?
             .iter()
-            .filter(|entry| entry["policy"] == rule_name),
+            .filter(|entry| entry["policy"] == *policy),
     )
     .ok()?;
     let evidence = embedded_json(&entry["properties"]["control"]);
     (entry["result"] == "pass"
         && entry["timestamp"]["seconds"] == finished_at
         && evidence["satisfied"] == true)
-        .then_some(evidence)
+        .then(|| evidence.as_object().cloned())
+        .flatten()
+}
+
+/// Property of a result that describes how its probe pod resolves names, if
+/// that isn't the default way.
+pub const NAME_RESOLUTION_PROPERTY: &str = "nameResolution";
+
+/// The settings of a probe pod that affect what a hostname refers to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NameResolution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns_config: Option<PodDNSConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    host_aliases: Vec<HostAlias>,
+}
+
+impl NameResolution {
+    pub fn of(pod: &PodSpec) -> Self {
+        Self {
+            // Kubernetes fills in the default.
+            dns_policy: pod
+                .dns_policy
+                .clone()
+                .filter(|policy| policy != "ClusterFirst"),
+            dns_config: pod
+                .dns_config
+                .clone()
+                .filter(|config| *config != PodDNSConfig::default()),
+            host_aliases: pod.host_aliases.clone().unwrap_or_default(),
+        }
+    }
+
+    fn from_value(value: &Value) -> Result<Self, String> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        Self::deserialize(value).map_err(|_| "the results have unknown DNS settings".to_string())
+    }
+
+    fn has_alias(&self, host: &str) -> bool {
+        self.host_aliases
+            .iter()
+            .flat_map(|alias| alias.hostnames.iter().flatten())
+            .any(|name| name.trim_end_matches('.').eq_ignore_ascii_case(host))
+    }
 }
 
 /// Where a tcp or http check connects to.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct Destination {
+    /// Without the dot at the end that makes a name fully qualified.
     host: String,
     port: u16,
+    is_fully_qualified: bool,
 }
 
 impl Destination {
     /// Read the destination from the `spec` that the probe reports with a result.
     fn from_spec(spec: &Value) -> Result<Self, String> {
         let destination = match spec["type"].as_str() {
-            Some("tcp") => spec["host"].as_str().zip(match &spec["port"] {
-                Value::String(port) => port.parse().ok(),
-                port => port.as_u64().and_then(|port| port.try_into().ok()),
-            }),
-            Some("http") => {
-                let url = spec["url"]
-                    .as_str()
-                    .and_then(|url| url::Url::parse(url).ok());
-                return url
-                    .as_ref()
-                    .and_then(|url| url.host_str().zip(url.port_or_known_default()))
-                    .map(|(host, port)| Self::new(host, port))
-                    .ok_or_else(|| "a destination could not be read from the results".to_string());
-            }
+            Some("tcp") => spec["host"]
+                .as_str()
+                .map(str::to_string)
+                .zip(match &spec["port"] {
+                    Value::String(port) => port.parse().ok(),
+                    port => port.as_u64().and_then(|port| port.try_into().ok()),
+                }),
+            Some("http") => spec["url"]
+                .as_str()
+                .and_then(|url| url::Url::parse(url).ok())
+                .and_then(|url| {
+                    url.host_str()
+                        .map(str::to_string)
+                        .zip(url.port_or_known_default())
+                }),
             _ => None,
         };
         destination
-            .map(|(host, port)| Self::new(host, port))
+            .map(|(host, port)| Self::new(&host, port))
             .ok_or_else(|| "a destination could not be read from the results".to_string())
     }
 
     fn new(host: &str, port: u16) -> Self {
         let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-        let host = match host.parse::<IpAddr>() {
-            Ok(address) => address.to_string(),
-            Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
-        };
-        Self { host, port }
+        let name = host.trim_end_matches('.');
+        Self {
+            host: match parse_address(host) {
+                Some(address) => address.to_string(),
+                None => name.to_ascii_lowercase(),
+            },
+            port,
+            is_fully_qualified: name.len() < host.len(),
+        }
     }
 
-    /// Reject names and addresses that mean something else in another pod.
-    fn check_shared(&self, same_namespace: bool) -> Result<(), String> {
-        let is_local = match self.host.parse::<IpAddr>() {
-            Ok(address) => address.is_loopback() || address.is_unspecified(),
-            Err(_) => self.host == "localhost" || self.host.ends_with(".localhost"),
+    fn is_same(&self, other: &Self) -> bool {
+        self.host == other.host && self.port == other.port
+    }
+
+    /// Reject names and addresses that can mean something else in the other pod.
+    fn check_shared(
+        &self,
+        same_namespace: bool,
+        resolutions: &[NameResolution; 2],
+    ) -> Result<(), String> {
+        let address = self.host.parse::<IpAddr>().ok();
+        let is_local = match address {
+            Some(address) => address.is_loopback() || address.is_unspecified(),
+            None => {
+                self.host == "localhost"
+                    || self.host.ends_with(".localhost")
+                    // Kubernetes adds these to /etc/hosts
+                    || self.host == "ip6-localhost"
+                    || self.host == "ip6-loopback"
+            }
         };
         if is_local {
             return Err(format!("{self} is a different destination in every pod"));
         }
-        let is_short_name = !self.host.contains(['.', ':']);
-        if is_short_name && !same_namespace {
+        if address.is_some() {
+            return Ok(());
+        }
+
+        if resolutions.iter().any(|dns| dns.has_alias(&self.host)) {
             return Err(format!(
-                "\"{}\" is a different Service in each namespace; include the namespace in both \
-                 rules, as in \"{}.<namespace>\"",
-                self.host, self.host
+                "\"{}\" is in the hostAliases of a probe pod, so it can be a different destination \
+                 for each; use an IP address in both rules",
+                self.host
+            ));
+        }
+        let [own, control] = resolutions;
+        if (&own.dns_policy, &own.dns_config) != (&control.dns_policy, &control.dns_config) {
+            return Err(format!(
+                "the two probe pods have different DNS settings, so \"{}\" can be a different \
+                 destination for each; use an IP address in both rules",
+                self.host
+            ));
+        }
+        // Names are looked up in the pod's own namespace first. `db` finds a Service
+        // there, and `db-0.db` a pod of a StatefulSet. Longer names can't.
+        let is_relative = !self.is_fully_qualified && self.host.split('.').count() < 3;
+        if is_relative && !same_namespace {
+            return Err(format!(
+                "\"{}\" can be a different destination in each namespace; use an IP address or a \
+                 full name in both rules, such as \"<service>.<namespace>.svc\" or a name that ends \
+                 with a dot",
+                self.host
             ));
         }
         Ok(())
     }
+}
+
+/// Parse an IP address in any notation that connecting to it accepts, such as `127.1`.
+fn parse_address(host: &str) -> Option<IpAddr> {
+    host.parse()
+        .ok()
+        .or_else(|| match url::Host::parse(host) {
+            Ok(url::Host::Ipv4(address)) => Some(IpAddr::V4(address)),
+            _ => None,
+        })
+        .map(|address: IpAddr| address.to_canonical())
 }
 
 impl std::fmt::Display for Destination {
@@ -681,48 +842,181 @@ mod tests {
 
     #[test]
     fn destinations_that_depend_on_the_pod_are_rejected() {
-        for host in ["localhost", "127.0.0.1", "::1", "0.0.0.0"] {
+        for host in [
+            "localhost",
+            "ip6-localhost",
+            "127.0.0.1",
+            "127.1",
+            "0x7f.1",
+            "2130706433",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "0",
+        ] {
             let spec = json!({"type": "tcp", "host": host, "port": 1});
             Case::destinations(spec.clone(), spec).assert_problem("in every pod");
         }
+    }
 
-        let spec = json!({"type": "tcp", "host": "db", "port": 1});
-        let mut case = Case::destinations(spec.clone(), spec);
-        assert_eq!(case.check().problem, None);
-        case.control["namespace"] = json!("ns");
-        assert_eq!(case.check().problem, None);
+    #[test]
+    fn names_relative_to_a_namespace_are_rejected_across_namespaces() {
+        for (host, is_shared) in [
+            ("db", false),
+            ("db-0.db", false),
+            ("example.com", false),
+            ("example.com.", true),
+            ("db.prod.svc", true),
+            ("db.prod.svc.cluster.local", true),
+            ("10.0.0.1", true),
+            ("fd00::1", true),
+        ] {
+            let spec = json!({"type": "tcp", "host": host, "port": 1});
+            let mut case = Case::destinations(spec.clone(), spec);
+            assert_eq!(case.check().problem, None, "{host}");
+            case.control["namespace"] = json!("ns");
+            assert_eq!(case.check().problem, None, "{host}");
+            case.control["namespace"] = json!("other");
+            if is_shared {
+                assert_eq!(case.check().problem, None, "{host}");
+            } else {
+                case.assert_problem("in each namespace");
+            }
+        }
+
+        // Both have to be unambiguous.
+        let spec = |host: &str| json!({"type": "tcp", "host": host, "port": 1});
+        let mut case = Case::destinations(spec("example.com."), spec("example.com"));
         case.control["namespace"] = json!("other");
         case.assert_problem("in each namespace");
     }
 
     #[test]
-    fn evidence_outlives_later_runs_of_the_control() {
-        let case = Case::new();
+    fn names_must_resolve_the_same_way_in_both_pods() {
+        let resolution = |pod: Value| {
+            let mut pod: Value = pod;
+            pod["containers"] = json!([]);
+            json!(NameResolution::of(&serde_json::from_value(pod).unwrap()))
+        };
+        assert_eq!(resolution(json!({"dnsPolicy": "ClusterFirst"})), json!({}));
+
+        let alias =
+            resolution(json!({"hostAliases": [{"ip": "10.0.0.1", "hostnames": ["DB.prod"]}]}));
+        let other_alias =
+            resolution(json!({"hostAliases": [{"ip": "10.0.0.1", "hostnames": ["cache"]}]}));
+        let dns_policy = resolution(json!({"dnsPolicy": "Default"}));
+        let dns_config = resolution(json!({"dnsConfig": {"nameservers": ["10.0.0.10"]}}));
+
+        for (own, control, problem) in [
+            (json!({}), json!({}), None),
+            (other_alias, json!({}), None),
+            (alias.clone(), alias.clone(), Some("hostAliases")),
+            (json!({}), alias.clone(), Some("hostAliases")),
+            (dns_policy.clone(), dns_policy.clone(), None),
+            (dns_policy, json!({}), Some("DNS settings")),
+            (dns_config.clone(), json!({}), Some("DNS settings")),
+            (json!({"dnsPolicy": 1}), json!({}), Some("unknown DNS")),
+        ] {
+            let mut case = Case::new();
+            case.result[NAME_RESOLUTION_PROPERTY] = own.clone();
+            case.entry["properties"][NAME_RESOLUTION_PROPERTY] = json!(control.to_string());
+            match problem {
+                Some(problem) => case.assert_problem(problem),
+                None => assert_eq!(case.check().problem, None, "{own} {control}"),
+            }
+        }
+
+        // An address isn't looked up.
+        let spec = json!({"type": "tcp", "host": "10.0.0.1", "port": 1});
+        let mut case = Case::destinations(spec.clone(), spec);
+        case.result[NAME_RESOLUTION_PROPERTY] = dns_config;
+        assert_eq!(case.check().problem, None);
+    }
+
+    fn accepted(case: &Case) -> Map<String, Value> {
         let mut result = case.result.clone();
         case.check().apply(&mut result);
+        assert_eq!(result["status"], "pass");
+        result["control"].as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn accepted_evidence_is_found_again_for_the_same_result() {
+        let case = Case::new();
+        let evidence = accepted(&case);
         let report = |generation: &str, seconds: i64, status: &str| -> DynamicObject {
             serde_json::from_value(json!({
                 "metadata": {"annotations": {(SPEC_GENERATION_ANNOTATION): generation}},
                 "results": [{
                     "policy": "blocked-db", "result": status, "timestamp": {"seconds": seconds},
-                    "properties": {"control": result["control"].to_string()},
+                    "properties": {"control": json!(evidence).to_string()},
                 }],
             }))
             .unwrap()
         };
-        let accepted = |report: DynamicObject| {
-            accepted_earlier(&case.result, "blocked-db", "7", Some(&report))
+        let find = |report: Option<DynamicObject>| {
+            accepted_earlier(&case.result, &json!("blocked-db"), "7", report.as_ref())
         };
         assert_eq!(
-            accepted(report("7", SECONDS, "pass")),
-            Some(result["control"].clone())
+            find(Some(report("7", SECONDS, "pass"))),
+            Some(evidence.clone())
         );
-        assert_eq!(accepted(report("6", SECONDS, "pass")), None);
-        assert_eq!(accepted(report("7", SECONDS + 1, "pass")), None);
-        assert_eq!(accepted(report("7", SECONDS, "error")), None);
+        assert_eq!(find(Some(report("6", SECONDS, "pass"))), None);
+        assert_eq!(find(Some(report("7", SECONDS + 1, "pass"))), None);
+        assert_eq!(find(Some(report("7", SECONDS, "error"))), None);
+        assert_eq!(find(None), None);
+    }
+
+    #[test]
+    fn evidence_outlives_later_runs_unless_the_control_failed_in_time() {
+        let evidence = accepted(&Case::new());
+        // The control ran again, `offset` seconds after the blocked result.
+        let check_again = |offset: i64, result: &str, outcome: &str| {
+            let mut case = Case::new();
+            case.entry["result"] = json!(result);
+            case.entry["properties"]["data"] = json!(json!({"outcome": outcome}).to_string());
+            case.entry["timestamp"]["seconds"] = json!(SECONDS + offset);
+            case.check().or_earlier(Some(evidence.clone()))
+        };
+        assert_eq!(check_again(7200, "pass", "reached").evidence, evidence);
+        assert_eq!(check_again(7200, "fail", "blocked").problem, None);
+        assert_ne!(check_again(3600, "fail", "blocked").problem, None);
+        assert_ne!(check_again(60, "error", "inconclusive").problem, None);
+        assert_ne!(check_again(60, "pass", "blocked").problem, None);
+        // This failure came before the evidence.
+        assert_eq!(check_again(-120, "fail", "blocked").problem, None);
+        // A newer success replaces the evidence.
+        assert_ne!(check_again(60, "pass", "reached").evidence, evidence);
+
+        // A crash says nothing about the destination.
+        let mut crashed = Case::new();
+        crashed.entry = Case::entry(json!({"type": "tcp"}), "");
+        crashed.entry["result"] = json!("error");
+        crashed.entry["timestamp"]["seconds"] = json!(SECONDS + 60);
+        crashed.assert_problem("result is `error`");
         assert_eq!(
-            accepted_earlier(&case.result, "blocked-db", "7", None),
+            crashed.check().or_earlier(Some(evidence.clone())).problem,
             None
         );
+
+        // Neither does a result for another destination.
+        let mut edited = Case::new();
+        edited.entry = Case::entry(json!({"type": "tcp", "host": "x.y", "port": 1}), "blocked");
+        edited.entry["result"] = json!("fail");
+        assert_eq!(edited.check().or_earlier(Some(evidence)).problem, None);
+        assert_ne!(edited.check().or_earlier(None).problem, None);
+    }
+
+    #[test]
+    fn controls_are_looked_at_again_while_they_matter() {
+        let control: Control =
+            serde_json::from_value(json!({"assertion": "up", "rule": "db"})).unwrap();
+        let mut result = Case::new().result;
+        result["control"] = json!({"satisfied": false});
+        let after = |result: &Value, age: i64| recheck_after(&control, result, SECONDS + age);
+        assert_eq!(after(&result, 99999), Some(Duration::from_secs(60)));
+        result["control"] = json!({"satisfied": true});
+        assert_eq!(after(&result, 3600), Some(Duration::from_secs(300)));
+        assert_eq!(after(&result, 3601), None);
     }
 }

@@ -2298,15 +2298,10 @@ kind: ClusterRole
 metadata:
   name: netchecks-operator
 rules:
-  # Events: posting events about reconciliation progress
-  - apiGroups: [""]
-    resources: [events]
-    verbs: [create]
-
   # NetworkAssertions: watch and reconcile across all namespaces
   - apiGroups: [netchecks.io]
     resources: [networkassertions]
-    verbs: [list, get, watch, patch, update]
+    verbs: [list, get, watch]
   - apiGroups: [netchecks.io]
     resources: [networkassertions/status]
     verbs: [patch, update]
@@ -2314,12 +2309,12 @@ rules:
   # PolicyReports: create and update from probe results
   - apiGroups: [wgpolicyk8s.io]
     resources: [policyreports]
-    verbs: [list, get, patch, create, update, watch]
+    verbs: [get, create, update]
 
   # Jobs and CronJobs: create probe workloads
   - apiGroups: [batch]
     resources: [jobs, cronjobs]
-    verbs: [create, list, get, update, patch, delete, watch]
+    verbs: [create, list, get, update, delete, watch]
 
   # Workloads: read the pod template that spec.workloadRef refers to
   - apiGroups: [apps]
@@ -2329,15 +2324,16 @@ rules:
   # ConfigMaps: store probe configuration
   - apiGroups: [""]
     resources: [configmaps]
-    verbs: [list, get, patch, create, update, delete]
+    verbs: [get, create, update]
 
-  # Pods: read probe pod status and logs
+  # Pods: read probe pod status and logs, and remove the labels of the workload
+  # that a probe stood in for once it has finished
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get, list, watch]
+    verbs: [list, patch]
   - apiGroups: [""]
     resources: [pods/log]
-    verbs: [get, list]
+    verbs: [get]
 ---
 # Source: netchecks/charts/policy-reporter/templates/clusterrolebinding.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -2765,4 +2761,6 @@ spec:
             - name: PROBE_IMAGE_PULL_POLICY
               value: "IfNotPresent"
             - name: PROBE_POD_CONFIG
-              value: "{\"affinity\":{},\"imagePullSecrets\":[],\"nodeSelector\":{},\"podAnnotations\":{},\"podSecurityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]},\"readOnlyRootFilesystem\":true},\"tolerations\":[]}"
+              value: "{\"activeDeadlineSeconds\":900,\"affinity\":{},\"imagePullSecrets\":[],\"nodeSelector\":{},\"podAnnotations\":{},\"podSecurityContext\":{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"securityContext\":{\"allowPrivilegeEscalation\":false,\"capabilities\":{\"drop\":[\"ALL\"]},\"readOnlyRootFilesystem\":true},\"startDelaySeconds\":5,\"tolerations\":[]}"
+            - name: PROBE_RESOURCES
+              value: "{\"requests\":{\"cpu\":\"20m\",\"memory\":\"64Mi\"}}"

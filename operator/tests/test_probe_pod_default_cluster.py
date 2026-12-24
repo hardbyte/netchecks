@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 from pytest import fixture
 
@@ -33,6 +34,20 @@ def test_probe_runs_in_a_restricted_namespace(netchecks, restricted_namespace):
 
     status = wait_for_reason(restricted_namespace, "restricted", "ProbeComplete")
     assert status["summary"] == {"pass": 3}
+
+
+def test_probe_waits_for_network_policies_before_its_first_check(netchecks, k8s_namespace):
+    assertion = network_assertion(k8s_namespace, "delayed", [tcp_rule()])
+    kubectl("apply -f -", assertion)
+    wait_for_reason(k8s_namespace, "delayed", "ProbeComplete")
+    [pod] = get(k8s_namespace, "pods -l netchecks.io/assertion=delayed")["items"]
+    # Some network plugins only apply policies once the container has started
+    started = datetime.fromisoformat(pod["status"]["containerStatuses"][0]["state"]["terminated"]["startedAt"])
+    [result] = get(k8s_namespace, "policyreport/delayed")["results"]
+    checked = datetime.fromisoformat(json.loads(result["properties"]["data"])["startTimestamp"])
+    assert (checked - started).total_seconds() >= 5
+
+    kubectl("delete --timeout=30s -f -", assertion)
 
 
 def test_services_do_not_route_to_probe_pods(netchecks, k8s_namespace):

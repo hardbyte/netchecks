@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from .conftest import IMAGE_TAG
 from .helpers import get, kubectl, network_assertion, tcp_rule, wait_for_reason, wait_until
 
 # The labels Helm charts put on pods, which network policies often select on
@@ -47,7 +48,10 @@ def test_probe_takes_on_the_identity_of_a_workload(netchecks, k8s_namespace):
     kubectl("apply -f -", [one_time, scheduled])
     for name in ("like-storefront", "like-storefront-scheduled"):
         wait_for_reason(k8s_namespace, name, "WorkloadNotFound")
-    assert kubectl(f"get job/like-storefront cronjob/like-storefront-scheduled -n {k8s_namespace} --ignore-not-found") == ""
+    assert (
+        kubectl(f"get job/like-storefront cronjob/like-storefront-scheduled -n {k8s_namespace} --ignore-not-found")
+        == ""
+    )
 
     workload = deployment(k8s_namespace, dnsConfig={"options": [{"name": "ndots", "value": "2"}]})
     kubectl("apply -f -", workload)
@@ -57,34 +61,119 @@ def test_probe_takes_on_the_identity_of_a_workload(netchecks, k8s_namespace):
     kubectl(f"create job manual-run -n {k8s_namespace} --from=cronjob/like-storefront-scheduled")
     wait_for_reason(k8s_namespace, "like-storefront-scheduled", "ProbeComplete")
 
-    selector = ",".join(f"{key}={value}" for key, value in LABELS.items())
-    pods = get(k8s_namespace, f"pods -l {selector}")["items"]
-    assert {pod["metadata"]["labels"]["netchecks.io/assertion"] for pod in pods} == {
-        "like-storefront",
-        "like-storefront-scheduled",
-    }
-    for pod in pods:
+    dns_config = {"options": [{"name": "ndots", "value": "2"}]}
+    for name in ("like-storefront", "like-storefront-scheduled"):
+        [pod] = get(k8s_namespace, f"pods -l netchecks.io/assertion={name}")["items"]
         assert pod["metadata"]["annotations"]["example.com/team"] == "shop"
-        assert pod["spec"]["dnsConfig"] == {"options": [{"name": "ndots", "value": "2"}]}
+        assert pod["spec"]["dnsConfig"] == dns_config
+        [result] = get(k8s_namespace, f"policyreport/{name}")["results"]
+        assert result["result"] == "pass"
+        assert json.loads(result["properties"]["nameResolution"]) == {"dnsConfig": dns_config}
 
-    kubectl("delete --timeout=30s -f -", [one_time, scheduled, workload])
+    # Without the workload, the scheduled probe can't run anymore. The other one already has.
+    kubectl("delete --timeout=30s -f -", workload)
+    reconcile_now(k8s_namespace, "like-storefront", "like-storefront-scheduled")
+    status = wait_for_reason(k8s_namespace, "like-storefront-scheduled", "WorkloadNotFound")
+    assert "summary" not in status
+    report = get(k8s_namespace, "policyreport/like-storefront-scheduled")
+    assert report["summary"] == {"error": 1}
+    assert "does not exist" in report["results"][0]["message"]
+    assert get(k8s_namespace, "policyreport/like-storefront")["summary"] == {"pass": 1}
+
+    kubectl("delete --timeout=30s -f -", [one_time, scheduled])
+
+
+def test_finished_probes_do_not_affect_the_workload(netchecks, k8s_namespace):
+    workload = deployment(k8s_namespace)
+    workload["spec"]["replicas"] = 2
+    workload["spec"]["template"]["spec"]["containers"] = [
+        {"name": "main", "image": f"ghcr.io/hardbyte/netchecks:{IMAGE_TAG}", "command": ["sleep", "3600"]}
+    ]
+    budget = {
+        "apiVersion": "policy/v1",
+        "kind": "PodDisruptionBudget",
+        "metadata": {"name": "storefront", "namespace": k8s_namespace},
+        "spec": {"maxUnavailable": 1, "selector": {"matchLabels": LABELS}},
+    }
+
+    def disruptions_allowed():
+        return get(k8s_namespace, "pdb/storefront")["status"].get("disruptionsAllowed")
+
+    kubectl("apply -f -", [workload, budget])
+    wait_until(lambda: disruptions_allowed() == 1, "the workload to be available")
+
+    # One probe reports a result, and the other one crashes until its Job gives up
+    crashing = {"name": "crash", "type": "http", "url": "https://kubernetes.default.svc", "body": "unsupported"}
+    assertions = [
+        network_assertion(k8s_namespace, "finished", [tcp_rule()], workloadRef=REF),
+        network_assertion(k8s_namespace, "crashed", [crashing], workloadRef=REF),
+    ]
+    kubectl("apply -f -", assertions)
+    wait_until(lambda: disruptions_allowed() == 0, "the probes to interfere with the budget while they run")
+    wait_for_reason(k8s_namespace, "finished", "ProbeComplete")
+    wait_for_reason(k8s_namespace, "crashed", "ProbeFailed", timeout=300)
+
+    def finished_pods():
+        pods = get(k8s_namespace, "pods -l netchecks.io/assertion")["items"]
+        return [pod for pod in pods if pod["metadata"]["labels"]["netchecks.io/assertion"] in ("finished", "crashed")]
+
+    def labels_are_reset():
+        names = {pod["metadata"]["labels"]["app.kubernetes.io/name"] for pod in finished_pods()}
+        return names == {"netchecks"}
+
+    wait_until(labels_are_reset, "the labels to be reset")
+    assert len(finished_pods()) > 2, "the crashed probe should have been retried"
+    wait_until(lambda: disruptions_allowed() == 1, "the budget to allow disruptions again")
+
+    kubectl("delete --timeout=60s -f -", [*assertions, budget, workload])
+
+
+def test_scheduled_probe_that_cannot_start_ends_as_an_error(netchecks, k8s_namespace):
+    name = "stuck"
+    settings = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "stuck-settings", "namespace": k8s_namespace},
+        "data": {"key": "value"},
+    }
+    context = [{"name": "settings", "configMap": {"name": "stuck-settings"}}]
+    assertion = network_assertion(k8s_namespace, name, [tcp_rule()], schedule="0 0 1 1 *", context=context)
+    kubectl("apply -f -", [settings, assertion])
+    wait_for_reason(k8s_namespace, name, "Progressing")
+    kubectl(f"create job {name}-one -n {k8s_namespace} --from=cronjob/{name}")
+    wait_for_reason(k8s_namespace, name, "ProbeComplete")
+
+    # The pod can't start without the ConfigMap that it mounts
+    kubectl("delete -f -", settings)
+    kubectl(f"create job {name}-two -n {k8s_namespace} --from=cronjob/{name}")
+    job = get(k8s_namespace, f"job/{name}-two")
+    assert job["spec"]["activeDeadlineSeconds"] == 900
+    kubectl(f'patch job/{name}-two -n {k8s_namespace} -p \'{{"spec": {{"activeDeadlineSeconds": 5}}}}\'')
+    status = wait_for_reason(k8s_namespace, name, "ProbeFailed")
+    assert status["summary"] == {"error": 1}
+    assert "didn't finish in time" in status["conditions"][0]["message"]
+    assert get(k8s_namespace, f"policyreport/{name}")["summary"] == {"error": 1}
+
+    kubectl("delete --timeout=30s -f -", assertion)
 
 
 def test_control_fails_when_the_destination_is_down(netchecks, k8s_namespace):
     # Nothing listens on this port, so the check is blocked and its control fails.
     down = {"host": "kubernetes.default.svc", "port": 9999, "timeout": 3}
+    control = {"assertion": "control-down", "rule": "reachable"}
+    blocked = tcp_rule("blocked", expected="fail", control=control, **down)
     assertions = [
-        network_assertion(
-            k8s_namespace,
-            "destination-down",
-            [tcp_rule("blocked", expected="fail", control={"assertion": "control-down", "rule": "reachable"}, **down)],
-        ),
+        network_assertion(k8s_namespace, "destination-down", [blocked]),
+        # The probe reports this rule under another name than the one in the spec
+        network_assertion(k8s_namespace, "templated-name", [{**blocked, "name": "{{ 'block' + 'ed' }}"}]),
         network_assertion(k8s_namespace, "control-down", [tcp_rule("reachable", **down)]),
     ]
     kubectl("apply -f -", assertions)
     wait_for_reason(k8s_namespace, "control-down", "ProbeComplete")
-    status = wait_for_reason(k8s_namespace, "destination-down", "ProbeComplete")
-    assert status["summary"] == {"error": 1}
+    for name in ("destination-down", "templated-name"):
+        status = wait_for_reason(k8s_namespace, name, "ProbeComplete")
+        assert status["summary"] == {"error": 1}
+        assert report_result(k8s_namespace, name, "blocked")["result"] == "error"
 
     reconcile_now(k8s_namespace, "destination-down")
     wait_until(

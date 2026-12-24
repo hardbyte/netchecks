@@ -22,6 +22,7 @@ Test results include `spec` (test configuration), `data` (results), and `status`
 - **Reconciler**: `operator/src/reconciler.rs` - Core reconciliation logic: ConfigMap creation, Job/CronJob management, PolicyReport updates
 - **Ownership**: `operator/src/ownership.rs` - All writes to objects that share the assertion's name; only touches objects whose controller owner reference is the assertion
 - **Workload identity**: `operator/src/workload.rs` - `spec.workloadRef`, which copies network-related pod settings from a live workload
+- **Finished probes**: `operator/src/finished_pods.rs` - Removes the workload's labels from finished probe pods, so that PodDisruptionBudgets and autoscalers ignore them
 - **Controls**: `operator/src/control.rs` - `control` on `expected: fail` rules, evaluated against another assertion's PolicyReport
 - **Configuration**: `operator/src/context.rs` - `OperatorConfig` loaded from env vars (PROBE_IMAGE_REPOSITORY, PROBE_IMAGE_TAG, etc.)
 - **Observability**: `operator/src/observability.rs` - Health endpoints (/livez, /readyz) and optional OTLP metrics

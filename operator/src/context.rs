@@ -1,6 +1,7 @@
 //! Shared operator context — configuration, Kubernetes client, and observability.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use k8s_openapi::api::core::v1::{
     Affinity, Capabilities, LocalObjectReference, PodSecurityContext, ResourceRequirements,
@@ -154,6 +155,10 @@ pub struct ProbePodConfig {
     pub node_selector: BTreeMap<String, String>,
     pub tolerations: Vec<Toleration>,
     pub affinity: Option<Affinity>,
+    /// How long a probe Job can take, including its retries.
+    pub active_deadline_seconds: NonZeroU32,
+    /// How long a probe waits before its first check.
+    pub start_delay_seconds: u32,
 }
 
 impl Default for ProbePodConfig {
@@ -185,6 +190,8 @@ impl Default for ProbePodConfig {
             node_selector: BTreeMap::new(),
             tolerations: Vec::new(),
             affinity: None,
+            active_deadline_seconds: NonZeroU32::new(900).expect("not zero"),
+            start_delay_seconds: 5,
         }
     }
 }
@@ -231,6 +238,16 @@ impl ProbePodConfig {
             tolerations: take_setting(&mut settings, "tolerations", defaults.tolerations),
             affinity: take_setting(&mut settings, "affinity", defaults.affinity)
                 .filter(|affinity| *affinity != Affinity::default()),
+            active_deadline_seconds: take_setting(
+                &mut settings,
+                "activeDeadlineSeconds",
+                defaults.active_deadline_seconds,
+            ),
+            start_delay_seconds: take_setting(
+                &mut settings,
+                "startDelaySeconds",
+                defaults.start_delay_seconds,
+            ),
         }
     }
 }
@@ -416,7 +433,9 @@ mod tests {
                 "podAnnotations": {"team": "network"},
                 "nodeSelector": {"pool": "probes"},
                 "tolerations": [{"key": "dedicated", "operator": "Exists"}],
-                "affinity": {"nodeAffinity": {}}
+                "affinity": {"nodeAffinity": {}},
+                "activeDeadlineSeconds": 60,
+                "startDelaySeconds": 0
             }"#,
         );
         assert_eq!(config.pod_security_context.run_as_user, Some(1234));
@@ -430,6 +449,8 @@ mod tests {
         assert_eq!(config.node_selector["pool"], "probes");
         assert_eq!(config.tolerations[0].key.as_deref(), Some("dedicated"));
         assert!(config.affinity.unwrap().node_affinity.is_some());
+        assert_eq!(config.active_deadline_seconds.get(), 60);
+        assert_eq!(config.start_delay_seconds, 0);
     }
 
     #[test]
@@ -454,6 +475,13 @@ mod tests {
         assert_eq!(config.security_context, defaults.security_context);
         assert_eq!(config.tolerations, []);
         assert_eq!(config.node_selector["a"], "b");
+
+        for (deadline, delay) in [("0", "-1"), ("-1", "1.5"), ("null", "null")] {
+            let config = ProbePodConfig::from_json(&format!(
+                r#"{{"activeDeadlineSeconds": {deadline}, "startDelaySeconds": {delay}}}"#
+            ));
+            assert_eq!(config, defaults, "{deadline} {delay}");
+        }
     }
 
     #[test]
