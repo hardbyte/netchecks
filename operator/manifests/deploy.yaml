@@ -1190,6 +1190,7 @@ spec:
                           Whether the check should pass or fail, or a template that evaluates to
                           one of these. Defaults to pass.
                         type: string
+                        nullable: true
                         anyOf:
                           - enum: [pass, fail]
                           - pattern: '\{\{.*\}\}'

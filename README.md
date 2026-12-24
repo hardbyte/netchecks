@@ -258,7 +258,7 @@ $ netcheck run --config tests/testdata/dns-config.json --exit-code
 | 0 | All checks ran. With `--exit-code`, every rule also has the status `pass` |
 | 1 | The configuration is invalid, or `netcheck` crashed |
 | 2 | The command line arguments are invalid |
-| 3 | With `--exit-code`, the status of at least one rule is `fail` or `error` |
+| 3 | With `--exit-code`, the status of at least one rule is `fail` or `error`, or there were no rules to run |
 
 Each rule needs a `type`, one of `dns`, `http`, `tcp`, `internal`, `postgres` or `postgres-grants`. `expected` can be `pass`
 (the default) or `fail`. The configuration is checked before any rule runs.

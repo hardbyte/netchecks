@@ -149,14 +149,32 @@ A pattern can also fail to evaluate, for example because it reads a key that isn
 
 | Situation | `expected: pass` | `expected: fail` |
 | --- | --- | --- |
-| The check got a response, so the key is probably misspelled | `fail` | `error` |
-| The check got no response, so `data['status-code']` and similar keys are missing | `fail` | depends on the [outcome](#asserting-that-access-is-blocked) |
-| The pattern uses a variable or function that doesn't exist | `fail` | `error` |
+| The destination answered | `fail` | `error` |
+| The destination didn't answer, so `data['status-code']` and similar keys are missing | `fail` | depends on the [outcome](#asserting-that-access-is-blocked) |
 
 The `message` of the result gives the reason. It names keys that are written in the pattern, but never quotes the data.
 
+With `expected: fail`, check that a header or JSON body is there before you read it. This rule asserts that a server
+doesn't identify itself, and `data.headers['X-Powered-By'] == 'PHP'` on its own would be an `error` without the header:
+
+```yaml
+      expected: fail
+      validate:
+        pattern: "'X-Powered-By' in data.headers && data.headers['X-Powered-By'] == 'PHP'"
+```
+
+In the same way, use `data['status-code'] == 200 && parse_json(data.body).debug == true` if only a 200 response has a
+JSON body.
+
+{% callout title="Known limitation" type="warning" %}
+A `dns` or `postgres` rule with `expected: fail` still passes if the check failed for an unrelated reason, such as a
+DNS server failure or a wrong database password. With `expected: pass`, a pattern such as `data.success == false` has the
+same problem. Assert on `data['response-code']` or `data.sqlstate` with `expected: pass` instead.
+{% /callout %}
+
 `expected` must be `pass` or `fail`, and defaults to `pass`. The Kubernetes API server rejects a `NetworkAssertion` with
-another value or an unknown `type`. In both the operator and the CLI, an invalid rule stops the run before any check is made.
+another value or an unknown `type`. In both the operator and the CLI, an invalid rule, including a pattern with a syntax
+error, stops the run before any check is made.
 
 ## Asserting that access is blocked
 
@@ -176,7 +194,8 @@ A service that is down looks the same as one that is blocked. Pair the rule with
 
 `expected: fail` is the simplest way to assert that access is blocked. A pattern such as `data.connected == false` with
 `expected: pass` is also true when the hostname doesn't resolve. If the check is inconclusive, an `http` or `tcp` rule
-like that is an `error` too, unless the pattern reads `data.outcome`:
+like that is an `error` too, unless the result of the pattern depends on `data.outcome`. Use `== 'blocked'` rather than
+`!= 'reached'`, which is also true for an inconclusive check:
 
 ```yaml
         pattern: "data.outcome == 'blocked'"

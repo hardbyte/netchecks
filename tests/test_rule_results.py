@@ -4,18 +4,20 @@ import http.server
 import json
 import re
 import socket
+import ssl
 import threading
 from pathlib import Path
 
 import dns.resolver
 import pytest
+import requests
 import yaml
 from typer.testing import CliRunner
 
 from netcheck import runner as netcheck_runner
 from netcheck.cli import NetcheckTestType, app
 from netcheck.runner import EXPECTED_VALUES, RULE_TYPES, check_individual_assertion, run_from_config
-from netcheck.validation import NetcheckConfigError, evaluate_validation_rule
+from netcheck.validation import NetcheckConfigError
 
 cli = CliRunner()
 REPO = Path(__file__).parent.parent
@@ -40,6 +42,12 @@ def server():
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.server.requests += 1
+            if self.path.startswith("/redirect?"):
+                self.send_response(302)
+                self.send_header("Location", self.path.split("?")[1])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             body = f"false: [{SECRET}".encode() if self.path == "/secret" else b"false"
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -109,10 +117,10 @@ def tcp_rule(port):
     [
         ("data['status_code'] == 200", "missing key 'status_code'"),
         ("data.status_code == 200", "missing key 'status_code'"),
-        ("datta.x == 1", "undefined variable or function 'datta'"),
-        ("contians(data.body, 'x')", "undefined variable or function 'contians'"),
+        ("datta.x == 1", "undefined variable or function, or a function call failed"),
+        ("contians(data.body, 'x')", "undefined variable or function, or a function call failed"),
         ("data.body > 100", "an operator doesn't support these operand types"),
-        ("data['status-code'].contains('2')", "function 'contains' doesn't support these argument types"),
+        ("data['status-code'].contains('2')", "undefined variable or function, or a function call failed"),
         ("parse_json(data.body).x[3] == 1", "an operator doesn't support these operand types"),
         ("1 / 0 == 1", "ZeroDivisionError"),
     ],
@@ -138,42 +146,26 @@ def test_missing_key_without_a_response_still_means_blocked(closed_port):
     assert "without a response: missing key 'status-code'" in result["message"]
 
 
-@pytest.mark.parametrize(
-    "pattern",
-    [
-        "datta.x == 1",
-        # The missing key is reported first and must not hide the undefined variable
-        "data['status-code'] == 200 && datta.x == 1",
-        "datta.x == 1 && data['status-code'] == 200",
-        "nofunction('a')",
-    ],
-)
-def test_undefined_name_is_an_error_even_when_blocked(closed_port, pattern):
-    result = run_rule(pattern, expected="fail", type="http", url=f"http://127.0.0.1:{closed_port}/")
-    assert result["status"] == "error"
-    assert "undefined variable or function" in result["message"]
-
-
-@pytest.mark.parametrize(
-    "pattern",
-    [
-        "data.headers.exists(h, h == 'X') && data['status-code'] == 200",
-        "data.items.all( item , item.contains('x'))",
-        "data.error.contains('x')",
-        "somecontext.key == data.body",
-    ],
-)
-def test_defined_names_are_not_reported_as_undefined(closed_port, pattern):
-    contexts = [{"name": "somecontext", "type": "inline", "data": {"key": "value"}}]
+def test_undefined_variable_does_not_hide_a_block(closed_port):
     rule = {"type": "http", "url": f"http://127.0.0.1:{closed_port}/"}
-    assert run_rule(pattern, contexts, expected="fail", **rule)["status"] == "pass"
+    assert run_rule("datta.x == 1", expected="fail", **rule)["status"] == "pass"
 
 
-def test_wrong_argument_type_is_not_an_undefined_function():
-    # cel reports both in the same way
-    evaluation = evaluate_validation_rule({"data": {"error": None}}, "data.error.contains('refused')")
-    assert not evaluation.passed
-    assert not evaluation.undefined_name
+def test_missing_key_when_reached_without_a_status_code(server, closed_port, monkeypatch):
+    pattern = "data['status_code'] == 200"
+    # A redirect to a destination that can't be reached
+    result = run_rule(pattern, expected="fail", **http_rule(server, f"/redirect?http://127.0.0.1:{closed_port}/"))
+    assert result["data"]["outcome"] == "reached"
+    assert "status-code" not in result["data"]
+    assert result["status"] == "error"
+
+    def fail(*args, **kwargs):
+        raise requests.exceptions.SSLError(ssl.SSLCertVerificationError("self-signed certificate"))
+
+    monkeypatch.setattr(requests.Session, "request", fail)
+    result = run_rule(pattern, expected="fail", type="http", url="https://127.0.0.1/")
+    assert result["data"]["outcome"] == "reached"
+    assert result["status"] == "error"
 
 
 def test_short_circuited_error_is_not_an_error(server):
@@ -297,6 +289,21 @@ def test_non_boolean_result_is_an_error_for_every_type(expected, server, closed_
         ({"type": None}, "'type' must be one of dns, http"),
         ({"validation": True}, "pattern must be a string"),
         ({"validate": {"pattern": False}}, "pattern must be a string"),
+        ({"validate": {"pattern": "data ="}}, "not a valid CEL expression"),
+        ({"validate": {"pattern": ""}}, "not a valid CEL expression"),
+        ({"validation": ""}, "not a valid CEL expression"),
+        ({"validate": None}, "'validate' must be an object"),
+        ({"validate": "data.connected"}, "'validate' must be an object"),
+        ({"url": None}, "'url' must be a non-empty string"),
+        ({"type": "tcp", "port": 1}, "'host' must be a non-empty string"),
+        ({"type": "tcp", "host": 1, "port": 1}, "'host' must be a non-empty string"),
+        ({"type": "tcp", "host": "h"}, "'port' must be a number"),
+        ({"type": "tcp", "host": "h", "port": "https"}, "'port' must be a number"),
+        ({"type": "tcp", "host": "h", "port": 0}, "'port' must be a number"),
+        ({"type": "tcp", "host": "h", "port": 65536}, "'port' must be a number"),
+        ({"type": "dns"}, "'host' must be a non-empty string"),
+        ({"type": "postgres", "dsn": "d"}, "'query' must be a non-empty string"),
+        ({"type": "postgres-grants"}, "'dsn' must be a non-empty string"),
     ],
 )
 def test_invalid_rule_stops_the_run_before_any_check(server, tmp_path, invalid, message):
@@ -334,6 +341,36 @@ def test_expected_and_type_are_checked_after_templating(closed_port):
         assert SECRET not in str(e.value)
 
 
+def test_syntax_error_does_not_quote_a_templated_pattern():
+    contexts = [{"name": "ctx", "type": "inline", "data": {"secret": f"{SECRET}'"}}]
+    with pytest.raises(NetcheckConfigError) as e:
+        run_rule("data.x == '{{ ctx.secret }}'", contexts, type="internal")
+    assert SECRET not in str(e.value)
+
+
+@pytest.mark.parametrize("command", [["http"], ["dns"], ["tcp"], ["postgres", "--dsn", "d", "--query", "q"]])
+@pytest.mark.parametrize("pattern", ["data =", ""])
+def test_validation_rule_option_is_checked(command, pattern):
+    result = cli.invoke(app, [*command, "--validation-rule", pattern])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "not a valid CEL expression" in result.stderr
+
+
+def test_json_keeps_its_types_when_the_rule_type_is_a_template(monkeypatch):
+    sent = {}
+
+    def check(*args, json_body, **kwargs):
+        sent["json"] = json_body
+        return {"spec": {}, "data": {"outcome": "reached", "status-code": 200}}
+
+    monkeypatch.setattr("netcheck.runner.http_request_check", check)
+    contexts = [{"name": "ctx", "type": "inline", "data": {"type": "http", "count": 3}}]
+    body = {"count": "{{ ctx.count }}"}
+    run_rule(None, contexts, type="{{ ctx.type }}", url="http://h/", method="post", json=body)
+    assert sent["json"] == {"count": 3}
+
+
 def test_library_callers_get_the_same_check_of_expected(closed_port):
     with pytest.raises(NetcheckConfigError):
         check_individual_assertion("tcp", {**tcp_rule(closed_port), "expected": "Fail"}, err_console=None)
@@ -349,6 +386,10 @@ def test_library_callers_get_the_same_check_of_expected(closed_port):
         "!data.connected",
         "data.connected == false && data.error != null",
         "data.error.contains('Name or service')",
+        "data.connected == false // data.outcome",
+        "data.connected == false && 'data.outcome' != ''",
+        "has(data.outcome) && data.connected == false",
+        "data.connected == false || data.outcome == 'blocked'",
     ],
 )
 def test_inconclusive_tcp_does_not_prove_a_block(unresolvable, pattern):
@@ -368,11 +409,22 @@ def test_inconclusive_http_does_not_prove_a_block(unresolvable, pattern):
     [
         "data.outcome == 'inconclusive'",
         "data['outcome'] != 'reached'",
+        "data[r'outcome'] == 'inconclusive'",
+        "[data].exists(d, d.outcome == 'inconclusive')",
         'data["outcome"] in ["blocked", "inconclusive"] && data.connected == false',
     ],
 )
 def test_rule_that_reads_the_outcome_decides_for_itself(unresolvable, pattern):
     assert run_rule(pattern, type="tcp", host="typo.example", port=443, expected="pass")["status"] == "pass"
+
+
+def test_messages_and_exceptions_do_not_quote_a_header():
+    # A Secret that ends with a newline makes an invalid header, and the error quotes its value
+    rule = {"type": "http", "url": "http://127.0.0.1/", "headers": {"Authorization": f"Bearer {SECRET}\n"}}
+    for expected, pattern in [("fail", None), ("pass", "!('status-code' in data)"), ("pass", None)]:
+        result = run_rule(pattern, expected=expected, **rule)
+        assert result["data"]["exception-type"] == "InvalidHeader"
+        assert SECRET not in json.dumps(result)
 
 
 def test_inconclusive_check_can_still_fail(unresolvable):
@@ -401,7 +453,7 @@ def write_config(tmp_path):
 
 @pytest.mark.parametrize(
     ("patterns", "exit_code"),
-    [(["true"], 0), (["true", "false"], 3), (["true", "'text'"], 3)],
+    [(["true"], 0), (["true", "false"], 3), (["true", "'text'"], 3), ([], 3)],
 )
 def test_exit_code_option(write_config, patterns, exit_code):
     config = write_config(*patterns)
@@ -438,6 +490,8 @@ def test_crd_accepts_the_same_values(path):
     )
     spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
     rule = spec["properties"]["rules"]["items"]["properties"]
+
+    assert rule["expected"]["nullable"] is True
 
     def enum(field):
         return next(option["enum"] for option in rule[field]["anyOf"] if "enum" in option)

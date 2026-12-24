@@ -52,6 +52,13 @@ def exit_for_config_error(error: NetcheckConfigError):
     raise typer.Exit(code=1)
 
 
+def run_check(*args, **kwargs):
+    try:
+        return check_individual_assertion(*args, **kwargs)
+    except NetcheckConfigError as e:
+        exit_for_config_error(e)
+
+
 @app.callback()
 def common(
     ctx: typer.Context,
@@ -79,7 +86,7 @@ def run(
         False,
         "--exit-code",
         is_flag=True,
-        help=f"Exit with code {EXIT_CODE_ASSERTION_FAILED} if the status of any rule is fail or error",
+        help=f"Exit with code {EXIT_CODE_ASSERTION_FAILED} unless every rule passes and at least one ran",
     ),
 ):
     """
@@ -102,9 +109,8 @@ def run(
 
     print_json(data=overall_results)
 
-    if exit_code and any(
-        result["status"] != "pass" for assertion in overall_results["assertions"] for result in assertion["results"]
-    ):
+    statuses = {result["status"] for assertion in overall_results["assertions"] for result in assertion["results"]}
+    if exit_code and statuses != {"pass"}:
         raise typer.Exit(code=EXIT_CODE_ASSERTION_FAILED)
 
 
@@ -166,18 +172,15 @@ def http(
         err_console.print("Netcheck http configuration:")
         err_console.print_json(data=safe_config)
 
-    try:
-        result = check_individual_assertion(
-            NetcheckTestType.http,
-            test_config,
-            err_console,
-            validation_rule,
-            verbose=verbose,
-            include_context=True,
-            include_payload=disable_redaction,
-        )
-    except NetcheckConfigError as e:
-        exit_for_config_error(e)
+    result = run_check(
+        NetcheckTestType.http,
+        test_config,
+        err_console,
+        validation_rule,
+        verbose=verbose,
+        include_context=True,
+        include_payload=disable_redaction,
+    )
 
     output_result(result, should_fail, verbose)
 
@@ -228,7 +231,7 @@ def dns(
     else:
         err_console.print("Validating result against custom validation rule")
 
-    result = check_individual_assertion(
+    result = run_check(
         NetcheckTestType.dns,
         test_config,
         err_console,
@@ -274,7 +277,7 @@ def tcp(
     else:
         err_console.print("Validating result against custom validation rule")
 
-    result = check_individual_assertion(
+    result = run_check(
         NetcheckTestType.tcp,
         test_config,
         err_console,
@@ -323,7 +326,7 @@ def postgres(
     else:
         err_console.print("Validating result against custom validation rule")
 
-    result = check_individual_assertion(
+    result = run_check(
         NetcheckTestType.postgres,
         test_config,
         err_console,
