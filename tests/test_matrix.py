@@ -201,10 +201,11 @@ def test_new_matrix_that_the_cluster_would_reject_is_refused():
 
 
 def test_long_names_are_shortened():
-    names = ["a" * 60 + end for end in ("1", "2")]
+    # Shortening one of them must not give it the name of another
+    names = ["a" * 35 + "-3", "a" * 35 + "-4", "a" * 60 + "1", "a" * 60 + "2"]
     items = [*(workload("Deployment", "web", name) for name in names), service("web", "db", {"port": 1})]
     sources = yaml.safe_load(create(items).stdout)["spec"]["sources"]
-    assert len({source["name"] for source in sources}) == 2
+    assert len({source["name"] for source in sources}) == len(names)
     assert all(len(source["name"]) <= 40 for source in sources)
     assert [source["workloadRef"]["name"] for source in sources] == names
 

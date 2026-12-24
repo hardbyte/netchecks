@@ -1,6 +1,7 @@
 """Create a NetworkMatrix, show its results, and turn the access it found into `allowFrom` lists."""
 
 import datetime
+import hashlib
 from collections import Counter
 
 # They are about one object in the cluster and don't belong in a manifest
@@ -249,9 +250,11 @@ def _unique_names(items: list[tuple[dict, str]], max_length: int) -> list[str]:
     counts = Counter(name for names in candidates for name in set(names))
 
     chosen = []
-    for number, names in enumerate(candidates, start=1):
+    for (item, _), names in zip(items, candidates):
         usable = (name for name in names if counts[name] == 1 and len(name) <= max_length)
-        shortened = f"{names[0][: max_length - 5].rstrip('-')}-{number}"
+        # Names of different kinds of workloads can be the same
+        digest = hashlib.sha256(f"{item['kind']} {names[-1]}".encode()).hexdigest()[:8]
+        shortened = f"{names[0][: max_length - 9].rstrip('-')}-{digest}"
         chosen.append(next(usable, shortened))
     return chosen
 
