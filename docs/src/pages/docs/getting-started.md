@@ -1,94 +1,105 @@
 ---
 title: Getting started
-pageTitle: Netchecks - Getting Started
-description: Learn how to get Netchecks set up in your own Kubernetes cluster.
+pageTitle: Getting started with Netchecks
+description: Install the Netchecks operator and run your first network assertion.
 ---
 
-Learn how to get Netchecks set up in your own Kubernetes cluster. {% .lead %}
+Install the operator, run one check, and read its result. {% .lead %}
 
 ---
-## Why does this exist?
 
-Like all software, security controls such as firewalls and network policies need validation to ensure they are working as intended. This is often done manually
-as part of a one-off cyber-security review. Best practice is to configure automated checks that notify team members when a security control is not working as expected.
-These can be as simple as a curl command in a cron job that tries to access a service that should be blocked and alerts if it succeeds. With Netchecks, you
-declare these checks declaratively and have them run automatically on a schedule, Netchecks will create PolicyReports that can be used for audit purposes, to trigger
-actions, alerts and notifications.
+## Install the operator
 
-## Quick start
-
-The Netchecks operator is a Kubernetes operator that helps users verify network policies and connectivity within their clusters. By creating NetworkAssertions, users can automate and schedule network tests, making it easier to ensure the network is operating as expected.
-
-
-### Prerequisites
-
-Before installing the Netchecks operator, ensure you have the following:
-
-- A Kubernetes cluster up and running
-- Kubectl installed and configured to communicate with your cluster
-
-### Installation
-
-Install the `Netchecks` operator with:
+You need a Kubernetes cluster, `kubectl` configured to talk to it, and Helm 3.
 
 ```shell
-kubectl create namespace netchecks
-kubectl apply -f https://github.com/hardbyte/netchecks/raw/main/operator/manifests/deploy.yaml
+helm repo add netchecks https://hardbyte.github.io/netchecks
+helm upgrade --install netchecks netchecks/netchecks \
+  -n netchecks --create-namespace
 ```
 
-Wait until the netchecks namespace is running a Deployment with a ready Pod:
+If the cluster already has `PolicyReport` resources from another tool such as Kyverno, read
+[this note](/docs/installation#clusters-that-already-use-policy-report) first.
+
+Wait for the operator to be ready:
 
 ```shell
-kubectl wait Deployment -n netchecks -l app.kubernetes.io/instance=netchecks-operator --for condition=Available --timeout=90s
+kubectl wait deployment -n netchecks -l app.kubernetes.io/instance=netchecks \
+  --for condition=Available --timeout=90s
 ```
 
-### Basic Usage
+## Write an assertion
 
-Create and apply your `NetworkAssertions` as any other Kubernetes resource.
-
-For example a `NetworkAssertion` with a single rule that checks HTTP requests to the Kubernetes API should succeed:
+This `NetworkAssertion` has one rule that should succeed and one that should not. Save it as
+`first-assertion.yaml`:
 
 ```yaml
 apiVersion: netchecks.io/v1
 kind: NetworkAssertion
 metadata:
-  name: http-k8s-api-should-work
+  name: first-assertion
   namespace: default
-  annotations:
-    description: Assert pod can connect to k8s API
 spec:
-  template:
-    metadata:
-      labels:
-        optional-label: applied-to-test-pod
-  schedule: "@hourly"
+  schedule: "*/5 * * * *"
   rules:
-    - name: kubernetes-version
-      type: http
-      url: https://kubernetes/version
-      verify-tls-cert: false
+    - name: kubernetes-api-reachable
+      type: tcp
+      host: kubernetes.default.svc
+      port: 443
       expected: pass
-      validate:
-        message: Http request to Kubernetes API should succeed.
+    - name: internet-blocked
+      type: tcp
+      host: 1.1.1.1
+      port: 443
+      expected: fail
 ```
 
+```shell
+kubectl apply -f first-assertion.yaml
+```
 
-{% callout title="What happens next?" %}
-Once you have applied the `NetworkAssertion`, Netchecks reacts by creating a `CronJob` in the
-same namespace to probe the network according to your schedule. After the first test has run
-Netchecks creates a `PolicyReport` resource with the same name in the same namespace as the `NetworkAssertion`.
-The `PolicyReport` contains information about the test run and the results of the test.
+Netchecks creates a `CronJob` in the same namespace. On each run it starts a probe pod that tries both
+connections.
+
+## Read the result
+
+After the first run, up to five minutes later, there is a `PolicyReport` with the same name as the assertion:
+
+```shell
+kubectl get policyreport first-assertion -n default
+```
+
+On a cluster with no egress restrictions, expect one pass and one fail. The `internet-blocked` rule fails
+because the connection to `1.1.1.1` succeeded. To see each rule:
+
+```shell
+kubectl get policyreport first-assertion -n default \
+  -o jsonpath='{range .results[*]}{.rule}{"\t"}{.result}{"\n"}{end}'
+```
+
+Add a network policy that blocks egress to the internet, and the rule passes on the next run.
+
+{% callout title="Test the pod you care about" %}
+Network policies select pods by label. To test the policy on a real workload, give the probe pod
+the labels your policies select on and the same service account. Don't copy `app.kubernetes.io/name`,
+`app.kubernetes.io/instance` or `app.kubernetes.io/component`: the operator uses them to find its probes, and no
+report is written if they change. See [Configuring probe pods](/docs/probe-pods).
 {% /callout %}
 
+## Clean up
+
+```shell
+kubectl delete networkassertion first-assertion -n default
+```
 
 {% quick-links %}
 
-{% quick-link title="Installation" icon="installation" href="/docs/installation" description="Step-by-step guides to setting up your system and installing the library." /%}
+{% quick-link title="TCP checks" icon="installation" href="/docs/tcp" description="Test connections to databases, caches and other services." /%}
 
-{% quick-link title="Architecture guide" icon="presets" href="/docs/architecture-guide" description="Learn how the internals work and contribute." /%}
+{% quick-link title="HTTP checks" icon="theming" href="/docs/http" description="Send requests and validate the response." /%}
 
-{% quick-link title="HTTP Probes" icon="theming" href="/docs/http" description="Validate HTTP connectivity and security controls." /%}
+{% quick-link title="Probe pods" icon="presets" href="/docs/probe-pods" description="Run probes with the labels and identity of a workload." /%}
 
-{% quick-link title="DNS Probes" icon="plugins" href="/docs/dns" description="Validate DNS resolution policies." /%}
+{% quick-link title="Alerting" icon="plugins" href="/docs/alerting" description="Get told when a result changes." /%}
 
 {% /quick-links %}

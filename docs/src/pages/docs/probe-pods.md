@@ -17,11 +17,15 @@ access into `spec.template`.
 | `metadata.annotations` | Match settings that other controllers read from annotations |
 | `spec.serviceAccountName` | Run with your workload's identity |
 | `spec.nodeSelector` | Run on the same nodes |
-| `spec.runtimeClassName` | Run under the same container runtime, such as gVisor or Kata Containers |
+| `spec.runtimeClassName` (unreleased) | Run under the same container runtime, such as gVisor or Kata Containers |
 
 Other fields in the template are ignored.
 
 ## Testing a sandboxed workload
+
+{% unreleased %}
+`runtimeClassName` is ignored in the current release. The other fields work.
+{% /unreleased %}
 
 AI agents and other untrusted code often run under a sandboxed runtime, which can have its own network
 stack. This example checks what a pod with an agent's labels, service account and runtime can reach:

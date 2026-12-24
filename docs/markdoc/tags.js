@@ -1,6 +1,7 @@
 import { ArchitectureDiagram } from '@/components/ArchitectureDiagram'
 import { Callout } from '@/components/Callout'
 import { QuickLink, QuickLinks } from '@/components/QuickLinks'
+import { Unreleased } from '@/components/Unreleased'
 
 const tags = {
   callout: {
@@ -14,6 +15,10 @@ const tags = {
       },
     },
     render: Callout,
+  },
+  // Marks content that describes `main` but is not in the latest release.
+  unreleased: {
+    render: Unreleased,
   },
   figure: {
     selfClosing: true,

@@ -23,6 +23,8 @@ pre[class*='language-'] {
   color: theme('colors.pink.400');
 }
 
+.token.atrule,
+.token.key,
 .token.attr-value,
 .token.class,
 .token.string,
@@ -32,7 +34,7 @@ pre[class*='language-'] {
 
 .token.punctuation,
 .token.attr-equals {
-  color: theme('colors.slate.500');
+  color: theme('colors.slate.300');
 }
 
 .token.unit,
