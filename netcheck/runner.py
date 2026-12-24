@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import time
 
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE, dns_lookup_check
 from netcheck.checks.http import (
@@ -19,10 +20,68 @@ from netcheck.checks.postgres import (
 )
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE, tcp_check
 from netcheck.context import LazyFileLoadingDict, replace_json_template, replace_template
-from netcheck.validation import NetcheckConfigError, evaluate_cel_with_context
+from netcheck.validation import NetcheckConfigError, RuleEvaluation, evaluate_validation_rule, validate_pattern
 from netcheck.version import NETCHECK_VERSION, OUTPUT_JSON_VERSION
 
 logger = logging.getLogger("netcheck.runner")
+
+# The NetworkAssertion CRD lists the same values
+RULE_TYPES = ("dns", "http", "tcp", "internal", "postgres", "postgres-grants")
+EXPECTED_VALUES = ("pass", "fail")
+
+_POSTGRES_TYPES = ("postgres", "postgres-grants")
+
+_DEFAULT_VALIDATION_RULES = {
+    "dns": DEFAULT_DNS_VALIDATION_RULE,
+    "http": DEFAULT_HTTP_VALIDATION_RULE,
+    "tcp": DEFAULT_TCP_VALIDATION_RULE,
+    "internal": "true",
+    "postgres": DEFAULT_POSTGRES_VALIDATION_RULE,
+    "postgres-grants": DEFAULT_POSTGRES_GRANTS_VALIDATION_RULE,
+}
+
+_REQUIRED_STRINGS = {
+    "dns": ("host",),
+    "http": ("url",),
+    "tcp": ("host",),
+    "postgres": ("dsn", "query"),
+    "postgres-grants": ("dsn",),
+}
+
+
+def validate_rule(rule: dict):
+    """
+    Check the options of a rule without running it.
+
+    Raises:
+        NetcheckConfigError: If the rule can't be run as written. Values can come from a template, so
+            the message doesn't quote them.
+    """
+    if rule.get("type") not in RULE_TYPES:
+        raise NetcheckConfigError(f"'type' must be one of {', '.join(RULE_TYPES)}")
+    if rule.get("expected") not in (None, *EXPECTED_VALUES):
+        raise NetcheckConfigError("'expected' must be 'pass' or 'fail'")
+
+    for field in _REQUIRED_STRINGS.get(rule["type"], ()):
+        # An empty DSN is valid, since libpq then connects with PGHOST and similar variables
+        if not isinstance(rule.get(field), str) or not (rule[field] or field == "dsn"):
+            raise NetcheckConfigError(f"'{field}' must be a {'' if field == 'dsn' else 'non-empty '}string")
+    if rule["type"] == "tcp":
+        try:
+            valid_port = 1 <= int(rule.get("port")) <= 65535
+        except (TypeError, ValueError):
+            valid_port = False
+        if not valid_port:
+            raise NetcheckConfigError("'port' must be a number from 1 to 65535")
+    if rule["type"] == "http":
+        validate_http_rule(rule)
+
+    validate = rule.get("validate", {})
+    if not isinstance(validate, dict):
+        raise NetcheckConfigError("'validate' must be an object")
+    for pattern in (rule.get("validation"), validate.get("pattern")):
+        if pattern is not None:
+            validate_pattern(pattern)
 
 
 def run_from_config(
@@ -30,7 +89,13 @@ def run_from_config(
     err_console,
     verbose: bool = False,
     include_context: bool = False,
+    start_delay: int = 0,
 ):
+    """
+    Run every rule of a configuration, after checking that all of them are valid.
+
+    `start_delay` is how many seconds to wait before the first check.
+    """
     if verbose:
         err_console.print(f"Loaded {len(netchecks_config['assertions'])} assertions")
 
@@ -70,7 +135,7 @@ def run_from_config(
         (i, j): replace_json_template(rule["json"], context)
         for i, assertion in enumerate(netchecks_config["assertions"])
         for j, rule in enumerate(assertion["rules"])
-        if rule.get("type") == "http" and "json" in rule
+        if "json" in rule and replace_template({"type": rule.get("type")}, context)["type"] == "http"
     }
 
     # Replace any template strings in the config
@@ -81,12 +146,17 @@ def run_from_config(
     # Reject invalid rules before any check runs, since a request may have side effects
     for assertion in netchecks_config["assertions"]:
         for rule in assertion["rules"]:
-            if rule["type"] == "http":
-                try:
-                    validate_http_rule(rule)
-                except NetcheckConfigError as e:
-                    rule_name = rule.get("name", "unnamed")
-                    raise NetcheckConfigError(f"Assertion '{assertion['name']}', rule '{rule_name}': {e}") from None
+            try:
+                validate_rule(rule)
+            except NetcheckConfigError as e:
+                rule_name = rule.get("name", "unnamed")
+                raise NetcheckConfigError(f"Assertion '{assertion['name']}', rule '{rule_name}': {e}") from None
+
+    # Network plugins often start a pod before they have applied its network policies. Until then a
+    # destination that will be blocked can be reached, and the reverse, so the first checks would
+    # report something that isn't true a moment later.
+    if start_delay:
+        time.sleep(start_delay)
 
     # Run each test
     for assertion in netchecks_config["assertions"]:
@@ -129,6 +199,10 @@ def check_individual_assertion(
     if include_payload is None:
         include_payload = include_context
 
+    validate_rule({**test_config, "type": test_type})
+    if validation_rule is not None:
+        validate_pattern(validation_rule)
+
     match test_type:
         case "dns":
             if verbose:
@@ -162,7 +236,7 @@ def check_individual_assertion(
             )
         case "internal":
             if verbose:
-                err_console.print(f"Internal check with command '{test_config['command']}'")
+                err_console.print("Internal check")
             test_detail = internal_check(
                 test_config.get("timeout", 5),
             )
@@ -193,24 +267,10 @@ def check_individual_assertion(
     if "name" in test_config:
         test_detail["name"] = test_config["name"]
 
-    uses_default_rule = validation_rule in (None, DEFAULT_HTTP_VALIDATION_RULE, DEFAULT_TCP_VALIDATION_RULE)
+    # The CLI passes the default rule explicitly
+    uses_default_rule = validation_rule in (None, _DEFAULT_VALIDATION_RULES[test_type])
     if validation_rule is None:
-        # use the default validation rule
-        match test_type:
-            case "http":
-                validation_rule = DEFAULT_HTTP_VALIDATION_RULE
-            case "dns":
-                validation_rule = DEFAULT_DNS_VALIDATION_RULE
-            case "tcp":
-                validation_rule = DEFAULT_TCP_VALIDATION_RULE
-            case "internal":
-                validation_rule = "true"
-            case "postgres":
-                validation_rule = DEFAULT_POSTGRES_VALIDATION_RULE
-            case "postgres-grants":
-                validation_rule = DEFAULT_POSTGRES_GRANTS_VALIDATION_RULE
-            case _:
-                raise NotImplementedError("Unknown check type")
+        validation_rule = _DEFAULT_VALIDATION_RULES[test_type]
     elif verbose:
         err_console.print("Using custom validation rule")
 
@@ -222,7 +282,11 @@ def check_individual_assertion(
             raise ValueError("validation_context cannot contain a 'data' or 'spec' key")
         test_detail.update(validation_context)
 
-    passed = evaluate_cel_with_context(test_detail, validation_rule)
+    evaluation = evaluate_validation_rule(test_detail, validation_rule)
+    passed = evaluation.passed
+    unproven = _reason_result_is_unproven(
+        test_type, test_detail, validation_rule, evaluation, test_config.get("expected") == "fail"
+    )
 
     # Remove the context from the `test_detail` object
     if not include_context and validation_context is not None:
@@ -238,6 +302,10 @@ def check_individual_assertion(
             if field in test_detail["data"]:
                 test_detail["data"][field] = "REDACTED"
 
+        # The error quotes the header, which often comes from a Secret
+        if test_detail["data"].get("exception-type") == "InvalidHeader":
+            test_detail["data"]["exception"] = "InvalidHeader (details REDACTED)"
+
     # A response can echo the request body, so both are redacted together
     if not include_payload and "json" in test_detail["spec"]:
         test_detail["spec"]["json"] = "REDACTED"
@@ -252,26 +320,33 @@ def check_individual_assertion(
     logger.info(f"Probe result: {test_detail}")
 
     if test_config.get("expected") == "fail":
-        status, message = _status_when_expected_to_fail(
-            test_detail["data"], passed, uses_default_rule, test_type
-        )
+        status, message = _status_when_expected_to_fail(test_type, test_detail["data"], passed, uses_default_rule)
         test_detail["status"] = status
         if message is not None:
             test_detail["message"] = message
     else:
         test_detail["status"] = "pass" if passed else "fail"
+        if evaluation.error is not None and not uses_default_rule:
+            without_response = "" if _has_response(test_type, test_detail["data"]) else " without a response"
+            test_detail["message"] = f"Could not evaluate the validation rule{without_response}: {evaluation.error}"
+
+    if unproven is not None:
+        test_detail["status"] = "error"
+        test_detail["message"] = unproven
 
     return test_detail
 
 
 def _status_when_expected_to_fail(
-    data: dict, passed: bool, uses_default_rule: bool, check_type: str | None = None
+    test_type: str, data: dict, passed: bool, uses_default_rule: bool
 ) -> tuple[str, str | None]:
     """
     Decide the status of an `expected: fail` rule, with a message when the reason isn't obvious.
 
     Without a custom validation rule, `expected: fail` asserts that the destination is blocked, so
-    any response is a failure. A custom rule states what must not be true, so it is only inverted.
+    any response is a failure. The Postgres checks assert a denied query or absent violations instead,
+    which only a server that was reached can show.
+    A custom rule states what must not be true, so it is only inverted.
     Probes that don't report an outcome (e.g. internal) are always inverted.
     """
     if passed:
@@ -279,20 +354,70 @@ def _status_when_expected_to_fail(
 
     outcome = data.get("outcome")
     if outcome == Outcome.inconclusive:
-        reason = data.get("exception") or data.get("error")
-        if data.get("sqlstate"):
-            # The server answered and rejected the statement, so the check says nothing about
-            # whether the destination is blocked; the error is the check's, not the path's.
-            return "error", (
-                f"The server answered with an error (SQLSTATE {data['sqlstate']}), "
-                f"which does not show the destination is blocked: {reason}"
-            )
+        # The text of an exception can quote the request, e.g. a header
+        reason = data.get("exception-type") or data.get("error")
+        if "sqlstate" in data:
+            reason = f"{reason} (SQLSTATE {data['sqlstate']})"
+        # psycopg has no SQLSTATE for an error that the server reports while connecting
+        if "sqlstate" in data or (test_type in _POSTGRES_TYPES and "failed: FATAL:" in data.get("exception", "")):
+            return "error", f"Inconclusive, the server's error does not show whether access is denied: {reason}"
         return "error", f"Inconclusive, could not tell whether the destination is blocked: {reason}"
     if outcome == Outcome.reached and uses_default_rule:
-        if check_type in ("postgres", "postgres-grants"):
-            # These rules assert that a query or a privilege is refused. A server that
-            # rejected it answered us, which is what the rule expects.
+        if test_type in _POSTGRES_TYPES:
             return "pass", None
-        detail = f"HTTP status {data['status-code']}" if "status-code" in data else data.get("exception")
+        if "status-code" in data:
+            detail = f"HTTP status {data['status-code']}"
+        else:
+            detail = data.get("response-code") or data.get("exception-type")
         return "fail", f"Expected the destination to be blocked, but it was reached: {detail}"
     return "pass", None
+
+
+def _reason_result_is_unproven(
+    test_type: str, test_detail: dict, validation_rule: str, evaluation: RuleEvaluation, expected_to_fail: bool
+) -> str | None:
+    """
+    Explain why neither `pass` nor `fail` would be justified, or return None if one of them is.
+    """
+    data = test_detail["data"]
+    if evaluation.not_boolean:
+        return f"Invalid validation rule: {evaluation.error}"
+
+    if expected_to_fail:
+        # Without a response, a missing key is what being blocked looks like. With one, it means that
+        # the rule asks for something that isn't there, such as a misspelled key.
+        # The default HTTP rule also has no status code to read if a redirect or certificate check
+        # failed, but it asserts that the destination is blocked, which that disproves.
+        if (
+            evaluation.error is not None
+            and _has_response(test_type, data)
+            and validation_rule != DEFAULT_HTTP_VALIDATION_RULE
+        ):
+            return f"Could not evaluate the validation rule: {evaluation.error}"
+        return None
+
+    # A rule such as `data.connected == false` is also true when no connection was attempted. Accept
+    # that only if the rule depends on the outcome, so that another outcome would change its answer.
+    if test_type in ("http", "tcp") and evaluation.passed and data.get("outcome") == Outcome.inconclusive:
+        if_reached = {**test_detail, "data": {**data, "outcome": Outcome.reached.value}}
+        if evaluate_validation_rule(if_reached, validation_rule).passed:
+            return (
+                "Inconclusive, the validation rule is true but the destination may not have been tested. "
+                "Check data.outcome in the rule if this result is expected: "
+                f"{data.get('exception-type') or data.get('error')}"
+            )
+    return None
+
+
+def _has_response(test_type: str, data: dict) -> bool:
+    """Whether the destination answered, so that the check says nothing about being blocked."""
+    match test_type:
+        case "http" | "tcp":
+            return data.get("outcome") == Outcome.reached
+        case "dns":
+            return data.get("response-code") == "NOERROR"
+        case "postgres" | "postgres-grants":
+            return data.get("success") is True
+        case _:
+            # An internal check has no destination that could be blocked
+            return True

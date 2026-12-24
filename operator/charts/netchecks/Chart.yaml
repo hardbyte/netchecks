@@ -6,7 +6,7 @@ icon: https://raw.githubusercontent.com/hardbyte/netchecks/main/.github/logo.png
 # This is the chart version. This version number should be incremented each time you make changes
 # to the chart and its templates, including the app version.
 # Versions are expected to follow Semantic Versioning (https://semver.org/)
-version: 0.5.0
+version: 0.6.0
 
 # This is the version number of the application being deployed. This version number should be
 # incremented each time you make changes to the application. Versions are not expected to
@@ -23,12 +23,26 @@ maintainers:
 annotations:
   # https://artifacthub.io/docs/topics/annotations/helm/
   artifacthub.io/changes: |
-    - kind: added
-      description: "CRD installation is configurable: crds.install, crds.keep and per-API-group toggles (crds.groups.netchecks, crds.groups.wgpolicyk8s). The CRDs moved from crds/ into templates/; see the README for the one-time adoption step when upgrading from chart 0.3.x."
-    - kind: fixed
-      description: "The operator discovers the served wgpolicyk8s.io PolicyReport API version at runtime (v1beta1 or v1alpha2) instead of requiring v1beta1, so crds.groups.wgpolicyk8s=false works with Kyverno-owned CRDs."
+    - kind: security
+      description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
     - kind: changed
-      description: "Operator 0.11.0: kube-rs 4 / k8s-openapi 0.28; a missing PolicyReport CRD is reported as a PolicyReportApiUnavailable status condition."
+      description: "The NetworkAssertion CRD validates spec.rules: at least one rule is required, each with a name and a supported type, and expected must be pass, fail or a template."
+    - kind: added
+      description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get on those kinds."
+    - kind: added
+      description: "control on expected: fail rules requires evidence from another NetworkAssertion that the blocked destination is up."
+    - kind: changed
+      description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
+    - kind: added
+      description: "probeConfig.startDelaySeconds (5) gives network policies time to apply before the first check, and probeConfig.activeDeadlineSeconds (900) limits how long a run can take."
+    - kind: changed
+      description: "probeConfig.resources has small default requests, so that probes don't stop a HorizontalPodAutoscaler that selects them."
+    - kind: changed
+      description: "The ClusterRole gains patch on pods, to remove a workload's labels from finished probe pods, and loses permissions that the operator doesn't use."
+    - kind: added
+      description: "operator.rbac.deletePods, off by default, lets PodDisruptionBudgets ignore finished probes on clusters such as OpenShift that restrict changes to owner references."
+    - kind: fixed
+      description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
   artifacthub.io/category: security
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"

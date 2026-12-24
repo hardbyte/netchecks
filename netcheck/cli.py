@@ -6,6 +6,7 @@ from pathlib import Path
 import typer
 from rich import print_json
 from rich.console import Console
+from rich.markup import escape
 
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE
 from netcheck.checks.http import NetcheckHttpMethod
@@ -21,6 +22,9 @@ logger = logging.getLogger("netcheck")
 logging.captureWarnings(True)
 
 err_console = Console(stderr=True)
+
+# Differs from the exit codes for an invalid configuration (1) and invalid arguments (2)
+EXIT_CODE_ASSERTION_FAILED = 3
 
 
 class NetcheckOutputType(str, Enum):
@@ -48,6 +52,13 @@ def exit_for_config_error(error: NetcheckConfigError):
     raise typer.Exit(code=1)
 
 
+def run_check(*args, **kwargs):
+    try:
+        return check_individual_assertion(*args, **kwargs)
+    except NetcheckConfigError as e:
+        exit_for_config_error(e)
+
+
 @app.callback()
 def common(
     ctx: typer.Context,
@@ -71,6 +82,20 @@ def run(
     # ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
     disable_redaction: bool = typer.Option(False, "--disable-redaction", is_flag=True),
+    start_delay: int = typer.Option(
+        0,
+        "--start-delay",
+        envvar="NETCHECK_START_DELAY",
+        min=0,
+        metavar="SECONDS",
+        help="Wait before the first check, so that network policies can take effect on a new pod",
+    ),
+    exit_code: bool = typer.Option(
+        False,
+        "--exit-code",
+        is_flag=True,
+        help=f"Exit with code {EXIT_CODE_ASSERTION_FAILED} unless every rule passes and at least one ran",
+    ),
 ):
     """
     Carry out all network assertions in given config file.
@@ -81,7 +106,7 @@ def run(
 
     # TODO: Validate the config format once stable
     try:
-        overall_results = run_from_config(data, err_console, verbose, disable_redaction)
+        overall_results = run_from_config(data, err_console, verbose, disable_redaction, start_delay)
     except NetcheckConfigError as e:
         exit_for_config_error(e)
 
@@ -91,6 +116,10 @@ def run(
         overall_results.pop("context", None)
 
     print_json(data=overall_results)
+
+    statuses = {result["status"] for assertion in overall_results["assertions"] for result in assertion["results"]}
+    if exit_code and statuses != {"pass"}:
+        raise typer.Exit(code=EXIT_CODE_ASSERTION_FAILED)
 
 
 @app.command()
@@ -151,24 +180,21 @@ def http(
         err_console.print("Netcheck http configuration:")
         err_console.print_json(data=safe_config)
 
-    try:
-        result = check_individual_assertion(
-            NetcheckTestType.http,
-            test_config,
-            err_console,
-            validation_rule,
-            verbose=verbose,
-            include_context=True,
-            include_payload=disable_redaction,
-        )
-    except NetcheckConfigError as e:
-        exit_for_config_error(e)
+    result = run_check(
+        NetcheckTestType.http,
+        test_config,
+        err_console,
+        validation_rule,
+        verbose=verbose,
+        include_context=True,
+        include_payload=disable_redaction,
+    )
 
     output_result(result, should_fail, verbose)
 
 
 def output_result(result, should_fail, verbose):
-    notify_test_result(result["status"], should_fail, verbose=verbose)
+    notify_test_result(result["status"], should_fail, verbose=verbose, message=result.get("message"))
     print_json(data=result)
 
 
@@ -213,7 +239,7 @@ def dns(
     else:
         err_console.print("Validating result against custom validation rule")
 
-    result = check_individual_assertion(
+    result = run_check(
         NetcheckTestType.dns,
         test_config,
         err_console,
@@ -259,7 +285,7 @@ def tcp(
     else:
         err_console.print("Validating result against custom validation rule")
 
-    result = check_individual_assertion(
+    result = run_check(
         NetcheckTestType.tcp,
         test_config,
         err_console,
@@ -308,7 +334,7 @@ def postgres(
     else:
         err_console.print("Validating result against custom validation rule")
 
-    result = check_individual_assertion(
+    result = run_check(
         NetcheckTestType.postgres,
         test_config,
         err_console,
@@ -320,12 +346,12 @@ def postgres(
     output_result(result, should_fail, verbose)
 
 
-def notify_test_result(status, should_fail, verbose=False):
+def notify_test_result(status, should_fail, verbose=False, message=None):
     """Describe a result whose status already accounts for whether the check should fail."""
     if not verbose:
         return
     if status == "error":
-        err_console.print("[yellow]:warning: Inconclusive, the check could not tell whether access is blocked[/]")
+        err_console.print(f"[yellow]:warning: {escape(message or 'The check has no reliable result')}[/]")
     elif should_fail:
         if status == "pass":
             err_console.print("[green]✔ Failed (as expected)[/]")

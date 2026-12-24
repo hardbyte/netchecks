@@ -6,9 +6,9 @@ metadata:
   annotations:
     netchecks.io/controls: "cis-k8s/5.3.1, cis-k8s/5.3.2"
     netchecks.io/description: >
-      Verify default-deny NetworkPolicy is enforced in the default
-      namespace. CIS Kubernetes Benchmark 5.3.2 requires a default
-      deny-all NetworkPolicy for each namespace.
+      Verify that a NetworkPolicy is enforced in the default namespace.
+      CIS Kubernetes Benchmark 5.3.2 requires every namespace to have
+      a NetworkPolicy. It doesn't have to deny everything.
     netchecks.io/severity: medium
 spec:
   schedule: "@hourly"

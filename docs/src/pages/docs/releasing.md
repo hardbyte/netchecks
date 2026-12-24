@@ -7,10 +7,14 @@ description: How to release a new version of Netchecks
 
 Netchecks is released via GitHub Actions. To make a release
 
-- Update `version` in `pyproject.toml` (CLI) and `operator/Cargo.toml` (operator). Ensure both versions match.
-- Update `version` and `appVersion` in `operator/charts/netchecks/Chart.yaml`. Ensure `appVersion` matches the version in the aforementioned files.
-- Make PR against the `main` branch and merge.
-- Create a GitHub release with the tag `v<semver>`, where `semver` is the same version as set above.
-- Note that a Helm release will automatically be created.
+- Update `version` in `pyproject.toml` (CLI) and `operator/Cargo.toml` (operator), along with
+  `uv.lock` and `operator/Cargo.lock`, and `version` and `appVersion` in `operator/charts/netchecks/Chart.yaml`. The CLI, operator and `appVersion` must match. `scripts/check_versions.py` checks this.
+- Regenerate `operator/manifests/deploy.yaml` with `operator/create-static-manifests.sh`, and move the unreleased entries
+  in `CHANGELOG.md` under the new version.
+- Make a PR against the `main` branch, merge it, and wait for CI on `main` to pass.
+- Push the tag `v<semver>`. The release workflow publishes the images, the PyPI package, the Helm chart and the GitHub
+  release. Don't publish a GitHub release by hand to create the tag, because that makes it public before any check has run.
+- After the release is published, set `LATEST_RELEASE` in `docs/src/lib/release.js` to the new version and remove the
+  `unreleased` tags from docs for features it includes.
 
 Note that the version needs to follow [semantic versioning](https://semver.org/).

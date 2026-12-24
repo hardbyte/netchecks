@@ -1,6 +1,8 @@
 import base64
 import json
 import logging
+import re
+from dataclasses import dataclass
 
 import yaml
 from cel import cel
@@ -14,6 +16,66 @@ logging.getLogger("cel").setLevel(logging.ERROR)
 
 class NetcheckConfigError(ValueError):
     """The check configuration is invalid. Messages must not contain resolved context values."""
+
+
+@dataclass(frozen=True)
+class RuleEvaluation:
+    """
+    The result of applying a validation rule to the data of a check.
+
+    `error` explains why the rule has no true or false answer. It never quotes the data, which can
+    contain secrets, only keys that are written in the rule.
+    """
+
+    passed: bool
+    error: str | None = None
+    # The rule evaluated to something other than true or false
+    not_boolean: bool = False
+
+
+def validate_pattern(pattern):
+    """
+    Raises:
+        NetcheckConfigError: If a validation pattern can't be parsed. The parser's error quotes the
+            pattern, which can contain templated secrets, so it isn't included.
+    """
+    if not isinstance(pattern, str):
+        raise NetcheckConfigError("The validation pattern must be a string")
+    try:
+        cel.compile(pattern)
+    except ValueError:
+        raise NetcheckConfigError("The validation pattern is not a valid CEL expression") from None
+
+
+def evaluate_validation_rule(context: dict, validation_rule: str) -> RuleEvaluation:
+    """Evaluate a valid pattern, keeping "the rule is false" apart from "the rule has no answer"."""
+    try:
+        result = evaluate_cel_with_context(context, validation_rule, strict=True)
+    except (ValueError, RuntimeError, LookupError, TypeError, ArithmeticError) as e:
+        return RuleEvaluation(False, _describe_evaluation_error(e, validation_rule))
+
+    if not isinstance(result, bool):
+        return RuleEvaluation(
+            False, f"it must be true or false, but its result has type {type(result).__name__}", not_boolean=True
+        )
+    return RuleEvaluation(result)
+
+
+def _describe_evaluation_error(error: Exception, validation_rule: str) -> str:
+    match error:
+        case KeyError(args=[str(key)]) if re.search(
+            rf"""(['"]){re.escape(key)}\1|\.\s*{re.escape(key)}\b""", validation_rule
+        ):
+            return f"missing key '{key}'"
+        case KeyError():
+            # The key was computed, possibly from the data
+            return "missing key"
+        case RuntimeError():
+            return "undefined variable or function, or a function call failed"
+        case TypeError():
+            return "an operator doesn't support these operand types"
+        case _:
+            return type(error).__name__
 
 
 def evaluate_cel_with_context(context: dict, validation_rule: str, strict: bool = False):

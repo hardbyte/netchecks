@@ -7,14 +7,25 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
+use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{watcher, Controller};
-use kube::{Api, Client};
+use kube::{Api, Client, ResourceExt};
 use tracing::info;
 
 use netchecks_operator::context::{OperatorConfig, OperatorContext};
 use netchecks_operator::crd::NetworkAssertion;
 use netchecks_operator::observability::{serve_health, OperatorObservability};
 use netchecks_operator::reconciler::{error_policy, reconcile};
+use netchecks_operator::watch_backoff::WatchBackoff;
+
+/// The assertion a probe Job is for, going by its labels.
+///
+/// Only decides what to reconcile. Whether the Job really belongs to the assertion
+/// is checked before its results are used.
+fn assertion_of_job(job: Job) -> Option<ObjectRef<NetworkAssertion>> {
+    let name = job.labels().get("app.kubernetes.io/instance")?;
+    Some(ObjectRef::new(name).within(&job.namespace()?))
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -83,11 +94,17 @@ async fn main() -> anyhow::Result<()> {
     observability.mark_ready();
 
     Controller::new(network_assertions, watcher::Config::default())
-        // Re-reconcile when owned Jobs change (e.g. when a probe Job completes).
-        .owns(jobs, watcher::Config::default())
+        // Re-reconcile when probe Jobs change (e.g. when one completes). This isn't
+        // `owns` because the Jobs of a scheduled assertion belong to its CronJob.
+        .watches(
+            jobs,
+            watcher::Config::default().labels("app.kubernetes.io/name=netchecks"),
+            assertion_of_job,
+        )
         // Re-reconcile when owned CronJobs change (e.g. when a scheduled Job
         // is spawned or completes, the CronJob status is updated).
         .owns(cronjobs, watcher::Config::default())
+        .trigger_backoff(WatchBackoff::default())
         .shutdown_on_signal()
         .run(reconcile, error_policy, ctx)
         .for_each(|result| async move {
