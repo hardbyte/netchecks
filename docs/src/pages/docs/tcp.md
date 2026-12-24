@@ -89,6 +89,9 @@ spec:
 The hostname has to resolve. Otherwise the result is an `error`, because the connection was never
 attempted. See [asserting that access is blocked](custom-validation-rules#asserting-that-access-is-blocked).
 
+A refused connection or a timeout counts as blocked, because network policies cause both. A service that isn't running
+causes them too, and the probe can't tell the difference.
+
 ## Custom Validation Rules
 
 You can write custom CEL validation rules to inspect the probe result data:
@@ -102,6 +105,9 @@ You can write custom CEL validation rules to inspect the probe result data:
         pattern: "data.connected == true && data.error == null"
         message: TCP connection should succeed with no errors.
 ```
+
+To assert that a connection is blocked, use `expected: fail` or `data.outcome == 'blocked'` rather than
+`data.connected == false`, which is also true when the hostname doesn't resolve. Netchecks reports that case as an `error`.
 
 The `data` object contains:
 - `connected` (bool) — whether the TCP connection was established
