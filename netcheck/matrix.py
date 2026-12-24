@@ -73,7 +73,9 @@ def _check_current(matrix: dict, report: dict):
     ready = next((c for c in status.get("conditions", []) if c["type"] == "Ready"), {})
     is_current = ready.get("observedGeneration") == matrix["metadata"].get("generation")
     last_round = status.get("lastRound")
-    if not last_round or not is_current or ready.get("status") == "Unknown":
+    # With any other reason, the last round can be about an earlier spec
+    has_finished = ready.get("reason") in ("RoundComplete", "SourcesFailed")
+    if not last_round or not is_current or not has_finished:
         raise BaselineError("No round has finished for the current spec of the matrix yet")
 
     start = datetime.datetime.fromisoformat(last_round["startTime"])

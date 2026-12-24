@@ -93,13 +93,19 @@ def edited(change):
     "matrix,report,message",
     [
         (edited(lambda m: m["metadata"].update(generation=4)), REPORT, "current spec"),
-        (edited(lambda m: m["status"]["conditions"][0].update(status="Unknown")), REPORT, "current spec"),
+        (
+            edited(lambda m: m["status"]["conditions"][0].update(status="Unknown", reason="Progressing")),
+            REPORT,
+            "current spec",
+        ),
+        (edited(lambda m: m["status"]["conditions"][0].update(reason="InvalidSchedule")), REPORT, "current spec"),
+        (edited(lambda m: m["status"]["conditions"][0].update(reason="ReportFailed")), REPORT, "current spec"),
         (edited(lambda m: m.pop("status")), REPORT, "current spec"),
         (edited(lambda m: m["status"]["lastRound"].update(specHash="new")), REPORT, "last round"),
         (REPORT, REPORT, "one NetworkMatrix"),
         (MATRIX, MATRIX, "one NetworkMatrix"),
     ],
-    ids=["edited", "running", "new", "stale-report", "no-matrix", "two-matrices"],
+    ids=["edited", "running", "invalid-schedule", "report-failed", "new", "stale-report", "no-matrix", "two-matrices"],
 )
 def test_results_that_are_not_about_the_matrix_are_refused(matrix, report, message):
     output = baseline(matrix, report)
