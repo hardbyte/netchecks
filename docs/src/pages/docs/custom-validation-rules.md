@@ -142,6 +142,11 @@ data.
 
 ## Rules without a true or false answer
 
+{% unreleased %}
+The current release judges other results by whether they are empty, and `expected: fail` passes when a pattern can't be
+evaluated. It doesn't check rules before it runs them.
+{% /unreleased %}
+
 A pattern has to evaluate to `true` or `false`. Any other result, such as the text of `data.body`, is reported as an
 `error`. Compare the value instead: `data.body == 'true'`.
 
