@@ -253,6 +253,10 @@ pub struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
 
+    /// Set if the first attempt was blocked and this is the outcome of the second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u8>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -520,6 +524,9 @@ fn parse_observation(data: &serde_json::Value) -> Option<Observation> {
         status_code: data["status-code"]
             .as_u64()
             .and_then(|code| code.try_into().ok()),
+        attempts: data["attempts"]
+            .as_u64()
+            .and_then(|attempts| attempts.try_into().ok()),
         error: error.map(|error| error.chars().take(200).collect()),
     })
 }
@@ -587,6 +594,7 @@ pub mod tests {
                     outcome: *outcome,
                     time: Some(1),
                     status_code: None,
+                    attempts: None,
                     error: None,
                 })
                 .collect(),
@@ -637,6 +645,7 @@ pub mod tests {
             {"name": "db", "results": [{"status": "pass", "data": {
                 "outcome": "blocked",
                 "connected": false,
+                "attempts": 2,
                 "error": "Connection timed out after 5s",
                 "endTimestamp": "2026-01-01T00:00:00.5+00:00",
             }}]},
@@ -657,6 +666,7 @@ pub mod tests {
                     {
                         "outcome": "blocked",
                         "time": 1_767_225_600,
+                        "attempts": 2,
                         "error": "Connection timed out after 5s",
                     },
                     {"outcome": "reached", "statusCode": 503, "error": "HTTPError"},

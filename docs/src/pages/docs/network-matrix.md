@@ -76,6 +76,18 @@ Decide for each `warn` whether the source should have access, and add it to one 
 - Sources in `denyFrom` must not.
 - Other sources are reported as before, and don't affect whether the matrix passes.
 
+To start from the access that exists today, let the [`netcheck` command line
+tool](https://github.com/hardbyte/netchecks#netcheck-command-line-tool) add every `warn` of the last round to
+`allowFrom`. It prints the changed manifest and doesn't touch the cluster:
+
+```shell
+kubectl get networkmatrix/shop clusterpolicyreport/shop -o json \
+  | netcheck matrix-baseline > shop.yaml
+```
+
+Review each source before you apply the file. The survey can't tell access that a workload needs from access that
+nobody has blocked yet, and access is missing if the destination was down.
+
 ## Close a destination
 
 When a destination has no more `warn` results, or only ones that shouldn't be there, turn on `Deny` for it:
@@ -88,7 +100,16 @@ When a destination has no more `warn` results, or only ones that shouldn't be th
 ```
 
 Every source that isn't in `allowFrom` must now be blocked. That includes sources you add to the matrix later. It only
-applies to workloads in `sources`: the matrix knows nothing about others.
+applies to workloads in `sources`. The `SourcesComplete` condition names the other Deployments, StatefulSets and
+DaemonSets in the same namespaces, so that you can add them:
+
+```shell
+kubectl get networkmatrix shop \
+  -o jsonpath='{.status.conditions[?(@.type=="SourcesComplete")].message}'
+```
+
+It doesn't include workloads that use the host's network, other kinds of pods such as those of a CronJob, or namespaces
+without a source.
 
 ## How results are judged
 
@@ -158,7 +179,7 @@ account name and other network settings as with
 isn't mounted.
 
 Destinations that were blocked are checked again at the end of the run, because network plugins can be slow to apply
-the rules that allow a new pod's traffic. All the results are published together when every source has finished.
+the rules that allow a new pod's traffic. `properties.attempts` is `2` for those. All the results are published together when every source has finished.
 
 The Jobs of the last round are kept so that you can read the logs of their pods:
 
@@ -180,6 +201,7 @@ the next round, so a matrix without a schedule keeps the `error` until you chang
 | `Ready` | `True` if the last round has results for every source. `False` if some have none, the schedule is invalid or the report can't be written. `Unknown` before the first round of a new or changed matrix has finished |
 | `Verified` | `True` if every declared check passed. `False` if one failed. `Unknown` if none failed but some are an `error`, or if nothing is declared |
 | `UndeclaredAccess` | `True` if a source reached a destination and nothing declares whether it should. `Unknown` if none did, but some sources have no results |
+| `SourcesComplete` | `True` if every Deployment, StatefulSet and DaemonSet in the namespaces of the sources is a source, except those that use the host's network. Updated at the end of each round |
 
 `status.summary` has the number of results of each kind in the last round.
 

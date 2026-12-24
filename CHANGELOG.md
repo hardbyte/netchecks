@@ -37,6 +37,7 @@
 
 - `netcheck run --exit-code` exits with code 3 if any rule has the status `fail` or `error`, or if there were no rules to run, for use in CI. Without it, the exit code is still 0 once all checks have run.
 - `netcheck run --start-delay SECONDS`, or `NETCHECK_START_DELAY`, waits before the first check.
+- `netcheck matrix-baseline` adds the access that a `NetworkMatrix` found to its `allowFrom` lists, and prints the manifest for review.
 - `netcheck run --recheck-delay SECONDS`, or `NETCHECK_RECHECK_DELAY`, checks blocked `http` and `tcp` destinations again after the last check, and reports the second result.
 - Results explain in `message` why a validation pattern could not be evaluated. The message never quotes the data, which can contain secrets.
 - **Security:** an invalid request header, such as one from a Secret that ends with a newline, no longer appears in `data.exception`. The error quoted the header's value, so earlier versions wrote it to the probe pod's log and the PolicyReport. Messages now give the type of an exception rather than its text, and a pattern with a syntax error is no longer quoted.
@@ -85,7 +86,7 @@
 - New value `operator.rbac.deletePods` (off by default) for clusters with the `OwnerReferencesPermissionEnforcement` admission plugin, such as OpenShift. Turn it on if you use `spec.workloadRef` with workloads that have a PodDisruptionBudget.
 - `probeConfig.resources` has small default requests. A HorizontalPodAutoscaler stops working if a pod that it selects has none.
 - The CRD of `NetworkMatrix`, and permissions for it and for `ClusterPolicyReport`. If you install the CRDs yourself, add `networkmatrices.netchecks.io`. The operator works without it.
-- The operator's ClusterRole can `get` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.
+- The operator's ClusterRole can `get` and `list` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef` and `NetworkMatrix`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.
 - Chart version bumped to **0.6.0**.
 
 ## 0.11.0
