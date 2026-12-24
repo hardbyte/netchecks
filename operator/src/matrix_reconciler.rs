@@ -58,6 +58,9 @@ const CONFIG_ANNOTATION: &str = "netchecks.io/config";
 /// Reason of the condition for a schedule that can't be parsed.
 const INVALID_SCHEDULE: &str = "InvalidSchedule";
 
+/// Asks for a round. Any value counts that the latest round didn't have when it started.
+const RUN_ANNOTATION: &str = "netchecks.io/run-requested-at";
+
 /// How long to wait for the logs of a probe that has finished.
 const LOG_DEADLINE: i64 = 300;
 
@@ -108,6 +111,7 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
     let now = Utc::now().trunc_subsecs(0);
     let hash = spec_hash(&matrix.spec);
     let mut status = matrix.status.clone().unwrap_or_default();
+    let run_request = matrix.annotations().get(RUN_ANNOTATION).cloned();
 
     let schedule = match matrix.spec.schedule.as_deref().map(parse_schedule) {
         None => None,
@@ -115,6 +119,7 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
         Some(Err(message)) => {
             let generation = matrix.meta().generation;
             status.observed_generation = generation;
+            status.next_round_time = None;
             let ready = condition("Ready", "False", INVALID_SCHEDULE, message);
             set_condition(&mut status, ready, generation, now);
             write_status(&matrices, &mut matrix, status).await?;
@@ -134,9 +139,12 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
         status.last_round = None;
     }
     if status.current_round.is_none() {
-        let due = next_round(&matrix.spec, schedule.as_ref(), &status, &hash);
+        let request = run_request.as_deref();
+        let due = next_round(&matrix.spec, schedule.as_ref(), &status, &hash, request);
+        status.next_round_time = due.map(|due| due.max(now));
         if due.is_some_and(|due| due <= now) {
             tracing::info!(name, "starting a round");
+            status.last_run_request = run_request.clone();
             status.current_round = Some(Round {
                 start_time: now,
                 completion_time: None,
@@ -189,6 +197,9 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
             completion_time: Some(now),
             ..round
         });
+        let request = run_request.as_deref();
+        let due = next_round(&matrix.spec, schedule.as_ref(), &status, &hash, request);
+        status.next_round_time = due.map(|due| due.max(now));
         write_status(&matrices, &mut matrix, status.clone()).await?;
     }
 
@@ -200,12 +211,14 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
     if status.current_round.is_some() {
         return Ok(Action::requeue(ROUND_REQUEUE));
     }
-    let due = next_round(&matrix.spec, schedule.as_ref(), &status, &hash);
-    Ok(Action::requeue(due.map_or(IDLE_REQUEUE, |due| {
-        // A round is due at a full second, and not before it.
-        let wait = (due - Utc::now()).to_std().unwrap_or_default();
-        wait.min(IDLE_REQUEUE) + Duration::from_secs(1)
-    })))
+    Ok(Action::requeue(status.next_round_time.map_or(
+        IDLE_REQUEUE,
+        |due| {
+            // A round is due at a full second, and not before it.
+            let wait = (due - Utc::now()).to_std().unwrap_or_default();
+            wait.min(IDLE_REQUEUE) + Duration::from_secs(1)
+        },
+    )))
 }
 
 fn parse_schedule(schedule: &str) -> Result<Cron, String> {
@@ -226,9 +239,13 @@ fn next_round(
     schedule: Option<&Cron>,
     status: &NetworkMatrixStatus,
     hash: &str,
+    run_request: Option<&str>,
 ) -> Option<DateTime<Utc>> {
     if spec.suspend {
         return None;
+    }
+    if run_request.is_some() && run_request != status.last_run_request.as_deref() {
+        return Some(DateTime::UNIX_EPOCH);
     }
     let last_round = status.last_round.as_ref();
     let Some(last) = last_round.filter(|round| round.spec_hash == hash) else {
@@ -935,7 +952,7 @@ mod tests {
         let mut spec = spec();
         let schedule = parse_schedule("*/5 * * * *").unwrap();
         let next = |spec: &NetworkMatrixSpec, schedule, status: &NetworkMatrixStatus| {
-            next_round(spec, schedule, status, "current")
+            next_round(spec, schedule, status, "current", None)
         };
         let immediately = Some(DateTime::UNIX_EPOCH);
         let done = after(round("current"));
@@ -952,6 +969,24 @@ mod tests {
         spec.suspend = true;
         assert_eq!(next(&spec, Some(&schedule), &done), None);
         assert_eq!(next(&spec, None, &Default::default()), None);
+    }
+
+    #[test]
+    fn a_request_starts_one_round() {
+        let mut spec = spec();
+        let mut status = after(round("current"));
+        let next = |spec: &NetworkMatrixSpec, status: &NetworkMatrixStatus, request| {
+            next_round(spec, None, status, "current", request)
+        };
+        assert!(next(&spec, &status, Some("1")).is_some());
+
+        status.last_run_request = Some("1".into());
+        assert_eq!(next(&spec, &status, Some("1")), None);
+        assert_eq!(next(&spec, &status, None), None);
+        assert!(next(&spec, &status, Some("2")).is_some());
+
+        spec.suspend = true;
+        assert_eq!(next(&spec, &status, Some("2")), None);
     }
 
     #[test]
@@ -973,7 +1008,7 @@ mod tests {
         let schedule = parse_schedule("0 0 30 2 *").unwrap();
         let status = after(round("current"));
         assert_eq!(
-            next_round(&spec(), Some(&schedule), &status, "current"),
+            next_round(&spec(), Some(&schedule), &status, "current", None),
             None
         );
     }

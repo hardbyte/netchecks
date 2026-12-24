@@ -37,7 +37,10 @@
 
 - `netcheck run --exit-code` exits with code 3 if any rule has the status `fail` or `error`, or if there were no rules to run, for use in CI. Without it, the exit code is still 0 once all checks have run.
 - `netcheck run --start-delay SECONDS`, or `NETCHECK_START_DELAY`, waits before the first check.
-- `netcheck matrix-baseline` adds the access that a `NetworkMatrix` found to its `allowFrom` lists, and prints the manifest for review.
+- `netcheck matrix` works with a `NetworkMatrix`. It reads JSON from `kubectl` and doesn't access the cluster.
+  - `netcheck matrix new` creates one from the workloads and Services in a cluster.
+  - `netcheck matrix show` prints the results as a grid.
+  - `netcheck matrix baseline` adds the access that was found to its `allowFrom` lists, and prints the manifest for review.
 - `netcheck run --recheck-delay SECONDS`, or `NETCHECK_RECHECK_DELAY`, checks blocked `http` and `tcp` destinations again after the last check, and reports the second result.
 - Results explain in `message` why a validation pattern could not be evaluated. The message never quotes the data, which can contain secrets.
 - **Security:** an invalid request header, such as one from a Secret that ends with a newline, no longer appears in `data.exception`. The error quoted the header's value, so earlier versions wrote it to the probe pod's log and the PolicyReport. Messages now give the type of an exception rather than its text, and a pattern with a syntax error is no longer quoted.
@@ -51,7 +54,7 @@
 
 ### Operator
 
-- **`NetworkMatrix`** (`netchecks.io/v1alpha1`) shows which workloads can reach which destinations. List workloads and destinations, and the operator checks every combination and writes the results to a `ClusterPolicyReport`. Declare which access is right with `allowFrom` and `denyFrom`, then set `unlistedSources: Deny` to require that everything else is blocked. A blocked connection only passes if another workload shows that the destination is up ([#368](https://github.com/hardbyte/netchecks/issues/368)). See [Network matrix](https://netchecks.io/docs/network-matrix).
+- **`NetworkMatrix`** (`netchecks.io/v1alpha1`) shows which workloads can reach which destinations. List workloads and destinations, and the operator checks every combination and writes the results to a `ClusterPolicyReport`. Declare which access is right with `allowFrom` and `denyFrom`, then set `unlistedSources: Deny` to require that everything else is blocked. A blocked connection only passes if another workload shows that the destination is up ([#368](https://github.com/hardbyte/netchecks/issues/368)). See [Network matrix](https://netchecks.io/docs/network-matrix). Set the annotation `netchecks.io/run-requested-at` to run a round right away, and alert on `status.nextRoundTime` to notice when rounds have stopped.
 - **`spec.workloadRef`** runs a probe with the labels, annotations, service account, scheduling, runtime class and DNS settings of a live Deployment, StatefulSet or DaemonSet, instead of a copy in `spec.template` that has to be kept up to date. See [Configuring probe pods](https://netchecks.io/docs/probe-pods).
 - **`control` on `expected: fail` rules** ties the result to a rule of another `NetworkAssertion` that reaches the same destination. A blocked result is reported as `error` instead of `pass` unless the control shows that the destination is up. Controls in another namespace have to allow it with the `netchecks.io/allow-control-from` annotation.
 - **A crashed probe no longer leaves an old `pass` in place.** The operator only looked at probe pods that succeeded, so when a later run crashed, the PolicyReport and status kept the previous result. Once the probe Job has used up its retries, every rule is now reported as `error` with the exit code and the pod to check for logs. If you alert on failed PolicyReport results, alert on `error` as well.

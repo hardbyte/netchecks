@@ -15,6 +15,17 @@ There is no `NetworkMatrix` resource.
 
 ## Survey your cluster
 
+The [`netcheck` command line tool](https://github.com/hardbyte/netchecks#netcheck-command-line-tool) can write a first
+matrix, with every Deployment, StatefulSet and DaemonSet as a source, and every TCP port of a Service as a destination:
+
+```shell
+kubectl get deployments,statefulsets,daemonsets,services -A -o json \
+  | netcheck matrix new shop -n storefront -n orders > shop.yaml
+```
+
+It reads JSON and doesn't need access to the cluster. Remove what you don't want to check, and add destinations outside
+of these namespaces, for example:
+
 ```yaml
 apiVersion: netchecks.io/v1alpha1
 kind: NetworkMatrix
@@ -43,11 +54,19 @@ schedule. See whether it has finished, then read the results:
 
 ```shell
 kubectl get networkmatrix shop
-kubectl get clusterpolicyreport shop -o json \
-  | jq -r '.results[] | [.policy, .rule, .result, .message] | @tsv'
+kubectl get clusterpolicyreport shop -o json | netcheck matrix show
 ```
 
-Each result has the destination as its `policy` and the source as its `rule`:
+```text
+Checks started at 2026-01-15 09:00 UTC
+
+            orders-db  payments-api  cloud-metadata
+storefront  reached    reached       reached
+reports     blocked    reached       reached
+```
+
+`unclear` means that the check was inconclusive. In the report, each result has the destination as its `policy` and the
+source as its `rule`:
 
 | Result | Meaning |
 | --- | --- |
@@ -76,13 +95,12 @@ Decide for each `warn` whether the source should have access, and add it to one 
 - Sources in `denyFrom` must not.
 - Other sources are reported as before, and don't affect whether the matrix passes.
 
-To start from the access that exists today, let the [`netcheck` command line
-tool](https://github.com/hardbyte/netchecks#netcheck-command-line-tool) add every `warn` of the last round to
-`allowFrom`. It prints the changed manifest and doesn't touch the cluster:
+To start from the access that exists today, let `netcheck` add every `warn` of the last round to `allowFrom`. It prints
+the changed manifest and doesn't touch the cluster:
 
 ```shell
 kubectl get networkmatrix/shop clusterpolicyreport/shop -o json \
-  | netcheck matrix-baseline > shop.yaml
+  | netcheck matrix baseline > shop.yaml
 ```
 
 Review each source before you apply the file. The survey can't tell access that a workload needs from access that
@@ -110,6 +128,18 @@ kubectl get networkmatrix shop \
 
 It doesn't include workloads that use the host's network, other kinds of pods such as those of a CronJob, or namespaces
 without a source.
+
+## Check again now
+
+To run a round without waiting for the schedule, for example after you change a network policy, set an annotation to a
+new value:
+
+```shell
+kubectl annotate networkmatrix shop --overwrite netchecks.io/run-requested-at="$(date +%s)"
+```
+
+If a round is running, another one starts when it has finished, since the first could have missed your change. The
+request waits while the matrix is suspended. `status.lastRunRequest` has the value for which the latest round started.
 
 ## How results are judged
 
@@ -151,7 +181,7 @@ at all in the round and never looked up a name, because its pod might not have h
 
 | Field | Description | Default |
 | --- | --- | --- |
-| `schedule` | When to run further rounds, in cron format and UTC | Only after a change |
+| `schedule` | When to run further rounds, in cron format and UTC | Only after a change or a request |
 | `suspend` | Don't start new rounds | `false` |
 | `sources[].name` | Name of the source in the results | Required |
 | `sources[].namespace` | Namespace of the workload | Required |
@@ -192,7 +222,7 @@ has finished.
 
 A source has no results if its workload doesn't exist, uses the host's network, or if the probe can't run in its
 namespace, for example because of a resource quota. The other sources still get theirs. This is only tried again in
-the next round, so a matrix without a schedule keeps the `error` until you change its sources or destinations.
+the next round. [Start one](#check-again-now) once you have fixed the cause.
 
 ## Conditions
 
@@ -205,8 +235,89 @@ the next round, so a matrix without a schedule keeps the `error` until you chang
 
 `status.summary` has the number of results of each kind in the last round.
 
+`status.nextRoundTime` is when the next round is due. While a round is running, it is when that round started.
+
+## Alerts
+
 Once a matrix is closed, alert if `Verified` isn't `True`. Until then, watch `UndeclaredAccess` for access that you
 didn't know about.
+
+That isn't enough on its own. If the operator stops, `Verified` keeps the value of the last round. Also alert if
+`nextRoundTime` is long ago. Read both from the status of the matrix, not from the operator, so that the alert works
+when the operator doesn't. [kube-state-metrics](https://github.com/kubernetes/kube-state-metrics) can do that with this
+configuration:
+
+```yaml
+kind: CustomResourceStateMetrics
+spec:
+  resources:
+    - groupVersionKind: {group: netchecks.io, version: v1alpha1, kind: NetworkMatrix}
+      metricNamePrefix: netchecks_matrix
+      labelsFromPath:
+        matrix: [metadata, name]
+      metrics:
+        - name: condition
+          help: Whether a condition of a NetworkMatrix is True
+          each:
+            type: Gauge
+            gauge:
+              path: [status, conditions]
+              labelsFromPath:
+                type: [type]
+              valueFrom: [status]
+        - name: next_round_time_seconds
+          help: When the next round is due, or when the one that is running started
+          each:
+            type: Gauge
+            gauge:
+              path: [status, nextRoundTime]
+          errorLogV: 5 # It is missing if there is no schedule
+        - name: checks
+          help: Checks of the last round by result
+          each:
+            type: Gauge
+            gauge:
+              path: [status, summary]
+              labelFromKey: result
+```
+
+With the kube-prometheus-stack chart, put this under `kube-state-metrics.customResourceState.config`, set
+`kube-state-metrics.customResourceState.enabled` to `true`, and allow kube-state-metrics to read the resource:
+
+```yaml
+kube-state-metrics:
+  rbac:
+    extraRules:
+      - apiGroups: [netchecks.io]
+        resources: [networkmatrices]
+        verbs: [list, watch]
+```
+
+Then add the alerts:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: network-matrix
+spec:
+  groups:
+    - name: network-matrix
+      rules:
+        - alert: NetworkMatrixNotVerified
+          expr: netchecks_matrix_condition{type="Verified"} != 1
+          for: 5m
+          annotations:
+            summary: Network matrix {{ $labels.matrix }} isn't verified
+        - alert: NetworkMatrixNotRunning
+          expr: time() - netchecks_matrix_next_round_time_seconds > 3600
+          annotations:
+            summary: Network matrix {{ $labels.matrix }} should have been checked over an hour ago
+```
+
+`NetworkMatrixNotVerified` also fires while a changed matrix has no results yet, and for a matrix that doesn't declare
+anything. Limit it with the `matrix` label if you have some that you only use as a survey. A matrix that is suspended,
+or that has no schedule, isn't due and doesn't raise `NetworkMatrixNotRunning`.
 
 ## Who can create a NetworkMatrix
 
