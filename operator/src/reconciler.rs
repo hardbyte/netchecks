@@ -112,17 +112,21 @@ impl ReconcileError {
         )
     }
 
-    /// Tell a Job or CronJob that the API server considers invalid apart from
-    /// errors that can go away by themselves.
+    /// Tell a Job or CronJob that the API server refuses apart from errors that
+    /// say nothing about it, such as a timeout.
     ///
     /// Not everything in a spec is validated here, such as the cron schedule and
-    /// the labels in `spec.template`.
+    /// the labels in `spec.template`. An admission policy or a quota can also refuse
+    /// a valid one, mostly with 403 or 400. That may be lifted later, but until then
+    /// nothing replaces the old results.
     fn or_probe_rejected(self, kind: &'static str) -> Self {
         match self {
-            Self::Kube(kube::Error::Api(err)) if err.code == 422 => Self::ProbeRejected {
-                kind,
-                message: err.message.clone(),
-            },
+            Self::Kube(kube::Error::Api(err)) if matches!(err.code, 400 | 403 | 422) => {
+                Self::ProbeRejected {
+                    kind,
+                    message: err.message.clone(),
+                }
+            }
             other => other,
         }
     }
@@ -392,9 +396,9 @@ pub fn error_policy(
         ReconcileError::NameConflict { .. } => Action::requeue(Duration::from_secs(15)),
         // Often deployed at the same time as the assertion.
         ReconcileError::WorkloadNotFound { .. } => Action::requeue(Duration::from_secs(60)),
-        ReconcileError::UnsupportedWorkload(_) | ReconcileError::ProbeRejected { .. } => {
-            Action::requeue(Duration::from_secs(300))
-        }
+        ReconcileError::UnsupportedWorkload(_) => Action::requeue(Duration::from_secs(300)),
+        // A policy or quota can change without an event for the assertion.
+        ReconcileError::ProbeRejected { .. } => Action::requeue(Duration::from_secs(60)),
         // Usually a missing/foreign CRD; give an operator time to install it.
         ReconcileError::PolicyReportDiscovery(_) => Action::requeue(Duration::from_secs(60)),
         _ => Action::requeue(Duration::from_secs(30)),
@@ -2330,8 +2334,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_rejected_probe_invalidates_results_after_a_failed_write() {
-        for (code, invalidates) in [(422, true), (403, false), (409, false), (500, false)] {
+    fn only_a_refused_probe_invalidates_results_after_a_failed_write() {
+        for (code, invalidates) in [
+            (400, true),
+            (403, true),
+            (422, true),
+            (409, false),
+            (429, false),
+            (500, false),
+        ] {
             let status = kube::core::Status::failure("spec.schedule: Invalid value", "")
                 .with_code(code)
                 .boxed();

@@ -180,3 +180,31 @@ def test_edit_that_kubernetes_rejects_replaces_the_old_pass(netchecks, k8s_names
     kubectl("apply -f -", assertion("bad-label"))
     wait_for_reason(k8s_namespace, "bad-label", "ProbeComplete")
     kubectl("delete --timeout=30s -f -", edited)
+
+
+def test_edit_that_a_quota_refuses_replaces_the_old_pass(netchecks, k8s_namespace):
+    def assertion(port):
+        return network_assertion(k8s_namespace, "refused", [tcp_rule(port=port)])
+
+    kubectl("apply -f -", assertion(443))
+    wait_for_reason(k8s_namespace, "refused", "ProbeComplete")
+
+    quota = {
+        "apiVersion": "v1",
+        "kind": "ResourceQuota",
+        "metadata": {"name": "no-jobs", "namespace": k8s_namespace},
+        "spec": {"hard": {"count/jobs.batch": "0"}},
+    }
+    kubectl("apply -f -", quota)
+    wait_until(lambda: get(k8s_namespace, "resourcequota/no-jobs").get("status", {}).get("hard"), "the quota to apply")
+
+    kubectl("apply -f -", assertion(444))
+    wait_for_reason(k8s_namespace, "refused", "ProbeRejected")
+    report = get(k8s_namespace, "policyreport/refused")
+    assert [entry["result"] for entry in report["results"]] == ["error"]
+    assert "exceeded quota" in report["results"][0]["message"]
+
+    # The probe runs once it is allowed to, without another edit
+    kubectl("delete -f -", quota)
+    wait_for_reason(k8s_namespace, "refused", "ProbeComplete", timeout=120)
+    kubectl("delete --timeout=30s -f -", assertion(444))
