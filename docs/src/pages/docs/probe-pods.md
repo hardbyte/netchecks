@@ -127,6 +127,14 @@ These also see a probe pod that has your workload's labels, for as long as the p
 Once the Job has completed or failed, the operator gives its pods the default labels of a probe again. A Job takes
 at most `probeConfig.activeDeadlineSeconds`, including retries.
 
+On clusters with the admission plugin `OwnerReferencesPermissionEnforcement`, such as OpenShift, a finished probe can
+still keep a PodDisruptionBudget from allowing evictions until one of the workload's pods changes. Set the Helm value
+`operator.rbac.deletePods` to `true` there. It allows the operator to delete pods, which the plugin requires for a
+change to a pod's owner.
+
+If you copy the labels of a DaemonSet in `spec.template`, its controller deletes the finished probe pod along with its
+logs. The results are kept. This doesn't happen with `workloadRef`.
+
 If the effect during a run is a problem too, use a different value for a label that the selector needs but your
 network policies don't.
 

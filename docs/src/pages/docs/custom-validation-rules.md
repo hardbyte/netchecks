@@ -294,7 +294,8 @@ A `pass` becomes an `error`, with a message that says why, unless the control:
 
 A `fail` stays a `fail`. While a control isn't satisfied, the operator checks it again about every minute, so
 it doesn't matter which assertion runs first. If the control fails later, but still within `maxAgeSeconds` of a
-result that it backed up, that result becomes an `error` too.
+result that it backed up, that result becomes an `error` too. Only the latest result of a control is kept, so a failure
+isn't noticed if the control has recovered before the operator checks it again.
 
 ### Scheduling a control
 

@@ -56,6 +56,8 @@
 - Results are no longer presented as current if the assertion can't run, for example because of an invalid spec, a name conflict or a missing workload. The PolicyReport then has an `error` for every rule, and `status.summary` is removed.
 - A probe that doesn't report exactly one result per rule is an `error`.
 - The labels of a workload are removed from a probe pod when its Job has finished. They would otherwise stop PodDisruptionBudgets from allowing evictions, and HorizontalPodAutoscalers from scaling, for as long as the Job existed.
+- The results of a run are kept if its pod is deleted before its Job, for example along with its node. The status used to go back to `Progressing`.
+- An unfinished Job from an earlier version gets a deadline after the upgrade, so that it can't prevent later runs.
 - The operator resumes within seconds after an API server restart. It could take more than a minute before.
 - `lastTransitionTime` only changes when the condition does.
 - The finished Job of a scheduled assertion is noticed right away, also if it was created by hand.
@@ -74,6 +76,7 @@
 
 - `probeConfig.imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity` are passed to the operator. They had no effect before.
 - New values `probeConfig.startDelaySeconds` (5) and `probeConfig.activeDeadlineSeconds` (900).
+- New value `operator.rbac.deletePods` (off by default) for clusters with the `OwnerReferencesPermissionEnforcement` admission plugin, such as OpenShift. Turn it on if you use `spec.workloadRef` with workloads that have a PodDisruptionBudget.
 - `probeConfig.resources` has small default requests. A HorizontalPodAutoscaler stops working if a pod that it selects has none.
 - The operator's ClusterRole can `get` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.
 - Chart version bumped to **0.6.0**.

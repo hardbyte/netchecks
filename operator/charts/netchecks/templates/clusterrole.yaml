@@ -35,7 +35,7 @@ rules:
   # that a probe stood in for once it has finished
   - apiGroups: [""]
     resources: [pods]
-    verbs: [list, patch]
+    verbs: [list, patch{{ if .Values.operator.rbac.deletePods }}, delete{{ end }}]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]

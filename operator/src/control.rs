@@ -327,7 +327,7 @@ fn only<T>(mut items: impl Iterator<Item = T>) -> Result<T, usize> {
 }
 
 /// PolicyReport properties are strings, so structured ones hold JSON.
-fn embedded_json(property: &Value) -> Value {
+pub fn embedded_json(property: &Value) -> Value {
     property
         .as_str()
         .and_then(|text| serde_json::from_str(text).ok())

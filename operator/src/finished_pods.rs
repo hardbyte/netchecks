@@ -7,6 +7,7 @@
 //! HorizontalPodAutoscaler from scaling, until the Job is deleted.
 
 use std::collections::BTreeMap;
+use std::sync::Once;
 
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::Pod;
@@ -18,11 +19,13 @@ use serde_json::json;
 use crate::crd::NetworkAssertion;
 use crate::ownership::{is_controlled_by, pods_of_job};
 use crate::reconciler::{is_finished, list_probe_jobs, probe_labels, ReconcileError};
+use crate::workload::{WorkloadKind, WorkloadRef};
 
 /// Give the finished pods of an assertion the labels of a plain probe pod.
 ///
 /// This waits for the whole Job, since its controller would undo the change of the
-/// owner reference while the Job is being retried.
+/// owner reference while the Job is being retried. Results have to be recorded
+/// before, because a pod can be deleted as a consequence (see [`release`]).
 pub async fn reset_labels_of_finished_pods(
     client: &Client,
     na: &NetworkAssertion,
@@ -52,26 +55,63 @@ pub async fn reset_labels_of_finished_pods(
         .await?
         .items;
 
+    let may_release = !stands_in_for_daemon_set(na);
     for job in &jobs {
         for pod in pods_of_job(pods.clone(), job) {
             let Some(labels) = label_changes(&pod, job, &name) else {
                 continue;
             };
-            // These have to be separate changes. A budget is only calculated again
-            // after a change to a pod that it selects, so removing the labels
-            // doesn't do it. A pod without a controller doesn't count, so the first
-            // change does. The Job still owns the pod and deletes it.
-            patch(
-                &pods_api,
-                &pod,
-                json!({"ownerReferences": without_controller(&pod)}),
-            )
-            .await?;
+            if may_release {
+                release(&pods_api, &pod).await?;
+            }
             patch(&pods_api, &pod, json!({"labels": labels})).await?;
             tracing::debug!(pod = %pod.name_any(), "reset the labels of a finished probe pod");
         }
     }
     Ok(())
+}
+
+/// Whether the probe has the labels of a DaemonSet.
+///
+/// Its controller adopts any pod with those labels that has no controller, even a
+/// finished one, and then deletes it. There is nothing to gain from [`release`]
+/// either: a budget that has to know the size of a DaemonSet never works, and the
+/// others don't count finished pods.
+fn stands_in_for_daemon_set(na: &NetworkAssertion) -> bool {
+    na.spec
+        .workload_ref
+        .as_ref()
+        .and_then(|workload| WorkloadRef::parse(workload).ok())
+        .is_some_and(|workload| workload.kind == WorkloadKind::DaemonSet)
+}
+
+/// Make a pod's Job its owner without being its controller.
+///
+/// A PodDisruptionBudget is only calculated again after a change to a pod that it
+/// selects, so removing the labels doesn't do it. A pod without a controller doesn't
+/// count, so this change does. The Job still deletes the pod when it is deleted.
+///
+/// If the labels were copied from a DaemonSet by hand, its controller deletes the pod.
+async fn release(pods: &Api<Pod>, pod: &Pod) -> Result<(), kube::Error> {
+    static WARN_ONCE: Once = Once::new();
+
+    let owners = json!({"ownerReferences": without_controller(pod)});
+    match patch(pods, pod, owners).await {
+        // The admission plugin OwnerReferencesPermissionEnforcement, which OpenShift
+        // uses, only allows this with permission to delete the pod.
+        Err(kube::Error::Api(err)) if err.code == 403 => {
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    error = %err,
+                    "not allowed to change the owner of finished probe pods. PodDisruptionBudgets \
+                     that select them can block evictions until another of their pods changes. Set \
+                     operator.rbac.deletePods in the Helm values to avoid this"
+                );
+            });
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 async fn patch(

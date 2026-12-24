@@ -39,6 +39,8 @@ annotations:
       description: "probeConfig.resources has small default requests, so that probes don't stop a HorizontalPodAutoscaler that selects them."
     - kind: changed
       description: "The ClusterRole gains patch on pods, to remove a workload's labels from finished probe pods, and loses permissions that the operator doesn't use."
+    - kind: added
+      description: "operator.rbac.deletePods, off by default, lets PodDisruptionBudgets ignore finished probes on clusters such as OpenShift that restrict changes to owner references."
     - kind: fixed
       description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
   artifacthub.io/category: security

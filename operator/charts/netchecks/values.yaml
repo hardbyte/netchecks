@@ -60,6 +60,15 @@ operator:
     # If not set and create is true, a name is generated using the fullname template
     name: "netcheck-operator"
 
+  rbac:
+    # Allow the operator to delete pods in all namespaces. It never does, but some
+    # clusters, such as OpenShift, use the admission plugin
+    # OwnerReferencesPermissionEnforcement, which requires this permission to change
+    # the owner of a pod. Turn it on there if you use `spec.workloadRef` with
+    # workloads that have a PodDisruptionBudget. Without it, a finished probe can
+    # keep the budget from allowing evictions until one of the workload's pods changes.
+    deletePods: false
+
   podAnnotations: {}
 
   podSecurityContext: {}

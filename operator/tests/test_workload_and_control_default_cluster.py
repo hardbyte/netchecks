@@ -128,6 +128,81 @@ def test_finished_probes_do_not_affect_the_workload(netchecks, k8s_namespace):
     kubectl("delete --timeout=60s -f -", [*assertions, budget, workload])
 
 
+def test_results_survive_when_a_daemon_set_deletes_the_probe_pod(netchecks, k8s_namespace):
+    labels = {"app": "node-agent"}
+    container = {"name": "main", "image": f"ghcr.io/hardbyte/netchecks:{IMAGE_TAG}", "command": ["sleep", "3600"]}
+    agent = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {"name": "node-agent", "namespace": k8s_namespace},
+        "spec": {
+            "selector": {"matchLabels": labels},
+            "template": {"metadata": {"labels": labels}, "spec": {"containers": [container]}},
+        },
+    }
+    kubectl("apply -f -", agent)
+    ref = {"kind": "DaemonSet", "name": "node-agent"}
+    template = {"metadata": {"labels": labels}}
+    names = ("like-agent", "copied-from-agent")
+    assertions = [
+        network_assertion(k8s_namespace, names[0], [tcp_rule()], workloadRef=ref),
+        network_assertion(k8s_namespace, names[1], [tcp_rule()], template=template),
+    ]
+    kubectl("apply -f -", assertions)
+    for name in names:
+        wait_for_reason(k8s_namespace, name, "ProbeComplete")
+
+    def probe_pods():
+        pods = get(k8s_namespace, "pods -l netchecks.io/assertion")["items"]
+        return {pod["metadata"]["labels"]["netchecks.io/assertion"]: pod for pod in pods}
+
+    # Its controller would adopt a finished pod that has the labels but no controller, and delete it
+    wait_until(lambda: "app" not in probe_pods()["like-agent"]["metadata"]["labels"], "the labels to be reset")
+    time.sleep(5)
+    [owner] = probe_pods()["like-agent"]["metadata"]["ownerReferences"]
+    assert (owner["kind"], owner["controller"]) == ("Job", True)
+
+    # That does happen if the labels are copied by hand. The results stay, whoever deletes the pod.
+    kubectl(f"delete pods -l netchecks.io/assertion=copied-from-agent -n {k8s_namespace}")
+    before = get(k8s_namespace, "policyreport/copied-from-agent")
+    reconcile_now(k8s_namespace, *names)
+    time.sleep(5)
+    for name in names:
+        assert wait_for_reason(k8s_namespace, name, "ProbeComplete")["summary"] == {"pass": 1}
+    after = get(k8s_namespace, "policyreport/copied-from-agent")
+    assert after["metadata"]["resourceVersion"] == before["metadata"]["resourceVersion"]
+
+    kubectl("delete --timeout=60s -f -", [*assertions, agent])
+
+
+def test_unfinished_run_of_an_older_version_gets_a_deadline(netchecks, k8s_namespace):
+    name = "upgraded"
+    kubectl("apply -f -", network_assertion(k8s_namespace, name, [tcp_rule()], schedule="0 0 1 1 *"))
+    wait_for_reason(k8s_namespace, name, "Progressing")
+    cron_job = get(k8s_namespace, f"cronjob/{name}")
+
+    # Older versions set no deadline, and the labels of the Job came from the assertion's template
+    pod_spec = {
+        "restartPolicy": "Never",
+        "containers": [{"name": "netcheck", "image": "netcheck"}],
+        "nodeSelector": {"netchecks.io/no-such-node": "true"},
+    }
+    owner = {"apiVersion": "batch/v1", "kind": "CronJob", "name": name, "uid": cron_job["metadata"]["uid"]}
+    metadata = {"name": f"{name}-1", "namespace": k8s_namespace, "labels": {"app": "shop"}}
+    job = {"apiVersion": "batch/v1", "kind": "Job", "spec": {"template": {"spec": pod_spec}}}
+    kubectl("apply -f -", {**job, "metadata": {**metadata, "ownerReferences": [{**owner, "controller": True}]}})
+    active = {"apiVersion": "batch/v1", "kind": "Job", "name": f"{name}-1", "namespace": k8s_namespace}
+    status = json.dumps({"status": {"active": [active]}})
+    kubectl(f"patch cronjob/{name} -n {k8s_namespace} --subresource=status --type=merge -p '{status}'")
+
+    def deadline():
+        return get(k8s_namespace, f"job/{name}-1")["spec"].get("activeDeadlineSeconds")
+
+    wait_until(lambda: deadline() == 900, "the Job to get a deadline")
+
+    kubectl(f"delete networkassertion/{name} -n {k8s_namespace} --timeout=30s")
+
+
 def test_scheduled_probe_that_cannot_start_ends_as_an_error(netchecks, k8s_namespace):
     name = "stuck"
     settings = {

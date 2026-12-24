@@ -16,15 +16,16 @@ use k8s_openapi::api::core::v1::{
     PodTemplateSpec, SecretVolumeSource, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{Api, DynamicObject, ListParams, LogParams, Patch, PatchParams};
+use kube::api::{Api, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
 use tracing::info;
 
 use crate::context::{DiscoveryError, OperatorConfig, OperatorContext};
 use crate::control::{
-    accepted_earlier, allows_control_from, check_control, recheck_after, validate_controls,
-    Control, NameResolution, Verdict, ALLOW_CONTROL_ANNOTATION, NAME_RESOLUTION_PROPERTY,
+    accepted_earlier, allows_control_from, check_control, embedded_json, recheck_after,
+    validate_controls, Control, NameResolution, Verdict, ALLOW_CONTROL_ANNOTATION,
+    NAME_RESOLUTION_PROPERTY,
 };
 use crate::crd::{common_labels, ContextSpec, NetworkAssertion, Rule, StatusCondition};
 use crate::finished_pods::{is_job_label, reset_labels_of_finished_pods};
@@ -37,6 +38,9 @@ use crate::workload::{copy_network_identity, WorkloadKind, WorkloadRef};
 /// Generation of the NetworkAssertion that a Job, or the PolicyReport made from
 /// its results, was created for.
 pub const SPEC_GENERATION_ANNOTATION: &str = "netchecks.io/spec-generation";
+
+/// UID of the Job whose results a PolicyReport has. Empty if they aren't from a Job.
+const JOB_UID_ANNOTATION: &str = "netchecks.io/job-uid";
 
 /// Label with the assertion's name on probe pods and the Jobs of a CronJob.
 ///
@@ -65,6 +69,9 @@ pub enum ReconcileError {
 
     #[error("failed to parse probe results: {0}")]
     ResultParse(String),
+
+    #[error("the logs of probe pod {0} are not available")]
+    LogsUnavailable(String),
 
     #[error("missing namespace on NetworkAssertion")]
     MissingNamespace,
@@ -121,8 +128,19 @@ pub async fn reconcile(
     }
 
     // This also applies if the assertion itself has a problem, since pods of
-    // earlier runs can still exist.
-    if let Err(err) = reset_labels_of_finished_pods(&ctx.kube_client, &resource).await {
+    // earlier runs can still exist. After other errors the results may not have been
+    // recorded yet, and this can cause a pod to be deleted.
+    let is_recorded = match &result {
+        Ok(_) => true,
+        Err(err) => err.invalidates_results(),
+    };
+    let reset = async {
+        if is_recorded {
+            reset_labels_of_finished_pods(&ctx.kube_client, &resource).await?;
+        }
+        Ok::<_, ReconcileError>(())
+    };
+    if let Err(err) = reset.await {
         tracing::warn!(%err, "failed to reset the labels of finished probe pods, will retry");
         if let Ok(outcome) = &mut result {
             outcome.action = Action::requeue(Duration::from_secs(30));
@@ -236,9 +254,20 @@ async fn reconcile_inner(
         let cron_job = build_cron_job(&resource, probe_job_spec, schedule)?;
         let cron_job = ensure_cron_job(&ctx.kube_client, &namespace, &uid, cron_job).await?;
         job_owners.extend(cron_job.uid());
+        let active = cron_job.status.and_then(|status| status.active);
+        for job_name in active.into_iter().flatten().filter_map(|job| job.name) {
+            let jobs: Api<Job> = Api::namespaced(ctx.kube_client.clone(), &namespace);
+            if let Some(job) = jobs.get_opt(&job_name).await? {
+                ensure_deadline(&jobs, job, &job_owners, &ctx.config).await?;
+            }
+        }
     } else {
         let job = build_job(&resource, probe_job_spec)?;
         ensure_job(&ctx.kube_client, &namespace, &job, existing_job.as_ref()).await?;
+        if let Some(job) = existing_job.filter(|_| job_is_current) {
+            let jobs: Api<Job> = Api::namespaced(ctx.kube_client.clone(), &namespace);
+            ensure_deadline(&jobs, job, &job_owners, &ctx.config).await?;
+        }
         // Clean up any stale CronJob left from a previous scheduled config
         delete_own_cronjob(&ctx.kube_client, &name, &namespace, &uid).await?;
     }
@@ -675,6 +704,43 @@ async fn ensure_job(
             Ok(())
         }
         result => result.map(|_| ()),
+    }
+}
+
+/// Give an unfinished Job of an older version of the operator a deadline.
+///
+/// If its pod can't start, it would otherwise never end, and prevent every later run
+/// of its CronJob. The deadline counts from the start of the Job.
+async fn ensure_deadline(
+    jobs: &Api<Job>,
+    mut job: Job,
+    owners: &[String],
+    config: &OperatorConfig,
+) -> Result<(), ReconcileError> {
+    let is_own = owners
+        .iter()
+        .any(|uid| is_controlled_by(&job.metadata, uid));
+    if !is_own || is_finished(&job) || job.metadata.deletion_timestamp.is_some() {
+        return Ok(());
+    }
+    let Some(spec) = job
+        .spec
+        .as_mut()
+        .filter(|spec| spec.active_deadline_seconds.is_none())
+    else {
+        return Ok(());
+    };
+    spec.active_deadline_seconds = Some(config.probe_pod.active_deadline_seconds.get().into());
+
+    let name = job.name_any();
+    match jobs.replace(&name, &PostParams::default(), &job).await {
+        // It was changed in the meantime, which triggers another reconcile.
+        Err(kube::Error::Api(err)) if matches!(err.code, 404 | 409) => Ok(()),
+        result => {
+            result?;
+            tracing::info!(name, "set a deadline on an unfinished Job");
+            Ok(())
+        }
     }
 }
 
@@ -1314,39 +1380,66 @@ async fn process_finished_jobs(
         tracing::warn!(name, namespace, job = %job.name_any(), message, "probe job failed");
 
         let probe_results = failed_probe_results(&na.spec.rules, &message, job_failed_at(job));
-        let summary = write_policy_report(ctx, na, namespace, uid, &probe_results).await?;
+        let summary =
+            write_policy_report(ctx, na, namespace, uid, &probe_results, Some(job)).await?;
         observability.record_policy_report_updated();
         return Ok(ProbeState::Failed { summary, message });
     }
 
-    let Some(pod) = latest_pod_in_phase(&pods, "Succeeded") else {
-        return Ok(ProbeState::Waiting { last_attempt: None });
+    let output = match latest_pod_in_phase(&pods, "Succeeded") {
+        Some(pod) => Some(read_probe_output(&pods_api, pod).await),
+        None => None,
+    };
+    let mut probe_results = match output {
+        Some(Ok(log)) => serde_json::from_str(&log).map_err(|err| {
+            ReconcileError::ResultParse(format!("failed to parse probe output as JSON: {err}"))
+        })?,
+        // The pod can be gone long before its Job, for example along with its node.
+        unavailable => {
+            let reports: Api<DynamicObject> = Api::namespaced_with(
+                client.clone(),
+                namespace,
+                ctx.policy_report_resource().await?,
+            );
+            let report = get_owned(&reports, "PolicyReport", &name, uid).await?;
+            match (recorded_results(report.as_ref(), job, na), unavailable) {
+                (Recorded::Results(results), _) => results,
+                (Recorded::Summary(summary), _) => {
+                    return Ok(ProbeState::Completed {
+                        summary,
+                        recheck_controls: None,
+                    });
+                }
+                (_, Some(Err(err))) => return Err(err),
+                (Recorded::Unknown, _) => {
+                    return Ok(ProbeState::Waiting { last_attempt: None });
+                }
+                (Recorded::Nothing, _) => {
+                    let message = format!(
+                        "The pod of probe job {} was deleted, and its results weren't kept. Run \
+                         the probe again.",
+                        job.name_any()
+                    );
+                    let results = failed_probe_results(&na.spec.rules, &message, None);
+                    let summary =
+                        write_policy_report(ctx, na, namespace, uid, &results, None).await?;
+                    return Ok(ProbeState::Failed { summary, message });
+                }
+            }
+        }
     };
 
-    let pod_name = pod.name_any();
-    tracing::info!(name, namespace, pod = %pod_name, "processing completed probe pod");
-
-    let log = pods_api.logs(&pod_name, &LogParams::default()).await?;
-
-    if log.starts_with("unable to retrieve container logs") {
-        tracing::warn!(pod = %pod_name, "unable to retrieve container logs");
-        return Ok(ProbeState::Waiting { last_attempt: None });
-    }
-
-    let mut probe_results: serde_json::Value = serde_json::from_str(&log).map_err(|err| {
-        ReconcileError::ResultParse(format!("failed to parse probe output as JSON: {err}"))
-    })?;
-
     if let Err(message) = results_of_rules(&mut probe_results, na.spec.rules.len()) {
-        tracing::warn!(name, namespace, pod = %pod_name, message, "unexpected probe output");
+        tracing::warn!(name, namespace, job = %job.name_any(), message, "unexpected probe output");
         let probe_results = failed_probe_results(&na.spec.rules, &message, None);
-        let summary = write_policy_report(ctx, na, namespace, uid, &probe_results).await?;
+        let summary =
+            write_policy_report(ctx, na, namespace, uid, &probe_results, Some(job)).await?;
         observability.record_policy_report_updated();
         return Ok(ProbeState::Failed { summary, message });
     }
     record_name_resolution(&mut probe_results, job);
     let recheck_controls = apply_controls(ctx, na, namespace, uid, &mut probe_results).await?;
-    let summary = write_policy_report(ctx, na, namespace, uid, &probe_results).await?;
+    let summary = write_policy_report(ctx, na, namespace, uid, &probe_results, Some(job)).await?;
 
     // Record probe duration metrics
     record_probe_metrics(&probe_results, &name, observability);
@@ -1356,6 +1449,86 @@ async fn process_finished_jobs(
         summary,
         recheck_controls,
     })
+}
+
+async fn read_probe_output(pods: &Api<Pod>, pod: &Pod) -> Result<String, ReconcileError> {
+    let name = pod.name_any();
+    tracing::info!(pod = %name, "processing completed probe pod");
+    let log = pods.logs(&name, &LogParams::default()).await?;
+    if log.starts_with("unable to retrieve container logs") {
+        return Err(ReconcileError::LogsUnavailable(name));
+    }
+    Ok(log)
+}
+
+/// What a PolicyReport says about a run whose output is gone.
+#[derive(Debug, PartialEq)]
+enum Recorded {
+    /// The results of the run, in the format of the probe's output.
+    Results(serde_json::Value),
+    /// The results are there but can't be read back, only their summary.
+    Summary(serde_json::Value),
+    /// The report is from an older version, which didn't record the run.
+    Unknown,
+    Nothing,
+}
+
+/// Read the results of a Job back from the assertion's own PolicyReport.
+fn recorded_results(report: Option<&DynamicObject>, job: &Job, na: &NetworkAssertion) -> Recorded {
+    let Some(report) = report else {
+        return Recorded::Nothing;
+    };
+    let summary = Recorded::Summary(report.data["summary"].clone());
+    let Some(job_uid) = report.annotations().get(JOB_UID_ANNOTATION) else {
+        // A one-time assertion has a single run for each spec. Older versions didn't
+        // record the spec either.
+        let is_current = match spec_generation(&report.metadata) {
+            Some(generation) => generation == current_generation(na),
+            None => na.metadata.generation == Some(1),
+        };
+        return if is_current && na.spec.schedule.is_none() {
+            summary
+        } else {
+            Recorded::Unknown
+        };
+    };
+    if Some(job_uid) != job.uid().as_ref()
+        || spec_generation(&report.metadata) != Some(current_generation(na).as_str())
+    {
+        return Recorded::Nothing;
+    }
+
+    let entries = report.data["results"].as_array().map(Vec::as_slice);
+    let entries = entries.unwrap_or_default();
+    if entries.len() != na.spec.rules.len() {
+        // Too many results to keep them all.
+        return summary;
+    }
+    let assertions: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let properties = &entry["properties"];
+            let mut result = serde_json::json!({
+                "name": entry["rule"],
+                "status": entry["result"],
+                "message": entry["message"],
+                "spec": embedded_json(&properties["spec"]),
+                "data": embedded_json(&properties["data"]),
+            });
+            let resolution = embedded_json(&properties[NAME_RESOLUTION_PROPERTY]);
+            if !resolution.is_null() {
+                result[NAME_RESOLUTION_PROPERTY] = resolution;
+            }
+            // Only a `pass` is checked against a control, which can then change it.
+            let control = embedded_json(&properties["control"]);
+            if control["satisfied"] == false {
+                result["status"] = serde_json::json!("pass");
+                result["message"] = serde_json::Value::Null;
+            }
+            serde_json::json!({"name": entry["policy"], "results": [result]})
+        })
+        .collect();
+    Recorded::Results(serde_json::json!({"assertions": assertions}))
 }
 
 /// The name and result of each rule in the probe's output, in the order of the rules.
@@ -1554,13 +1727,15 @@ fn record_probe_metrics(
 /// [`OperatorContext::policy_report_resource`]) because the shared `wgpolicyk8s.io`
 /// CRDs are distributed by several projects that serve different version sets.
 ///
-/// Returns the summary of the results.
+/// `job` is the Job that the results are from, if any. Returns the summary of the
+/// results.
 async fn write_policy_report(
     ctx: &OperatorContext,
     na: &NetworkAssertion,
     namespace: &str,
     uid: &str,
     probe_results: &serde_json::Value,
+    job: Option<&Job>,
 ) -> Result<serde_json::Value, ReconcileError> {
     let assertion_name = na.name_any();
     let api_resource = ctx.policy_report_resource().await?;
@@ -1586,6 +1761,10 @@ async fn write_policy_report(
 
     let mut annotations = spec_generation_annotation(na);
     annotations.extend([
+        (
+            JOB_UID_ANNOTATION.to_string(),
+            job.and_then(|job| job.uid()).unwrap_or_default(),
+        ),
         ("category".to_string(), "Network".to_string()),
         ("created-by".to_string(), "netcheck".to_string()),
         (
@@ -1643,7 +1822,7 @@ async fn report_error(
     if report.is_some_and(|report| is_controlled_by(&report.metadata, &uid)) {
         // Without a time, so that repeating this doesn't change the report.
         let results = failed_probe_results(&na.spec.rules, &error.to_string(), None);
-        write_policy_report(ctx, na, &namespace, &uid, &results).await?;
+        write_policy_report(ctx, na, &namespace, &uid, &results, None).await?;
     }
     Ok(())
 }
@@ -1941,6 +2120,70 @@ mod tests {
         na.metadata.generation = Some(2);
         assert!(!is_for_current_spec(&job, &na));
         assert!(!is_for_current_spec(&unannotated, &na));
+    }
+
+    #[test]
+    fn results_survive_the_loss_of_the_pod() {
+        let mut na = test_network_assertion("a", vec![simple_http_rule(), simple_http_rule()]);
+        let mut job = finished_job("job", "2026-01-01T00:00:00Z", "Complete");
+        job.metadata.uid = Some("run-1".to_string());
+        // What the probe reports, then what applying the controls makes of it
+        let output = serde_json::json!({"assertions": [
+            {"name": "blocked", "results": [{
+                "name": "blocked", "status": "pass",
+                "spec": {"type": "tcp", "host": "db", "port": 1},
+                "data": {"outcome": "blocked", "endTimestamp": "2026-01-01T00:00:00+00:00"},
+                "nameResolution": {"dnsPolicy": "Default"},
+            }]},
+            {"name": "other", "results": [{
+                "name": "other", "status": "fail", "message": "why", "spec": {}, "data": {},
+            }]},
+        ]});
+        let mut judged = output.clone();
+        let result = &mut judged["assertions"][0]["results"][0];
+        result["status"] = serde_json::json!("error");
+        result["message"] = serde_json::json!("the control failed");
+        result["control"] = serde_json::json!({"satisfied": false});
+        let report = |uid: Option<&str>| -> DynamicObject {
+            let mut annotations = serde_json::json!(spec_generation_annotation(&na));
+            if let Some(uid) = uid {
+                annotations[JOB_UID_ANNOTATION] = serde_json::json!(uid);
+            }
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"annotations": annotations},
+                "results": convert_results_for_policy_report(&judged),
+                "summary": {"error": 1, "fail": 1},
+            }))
+            .unwrap()
+        };
+        let (current, other_run, old) = (report(Some("run-1")), report(Some("")), report(None));
+
+        let Recorded::Results(mut results) = recorded_results(Some(&current), &job, &na) else {
+            panic!("the results should be readable");
+        };
+        // So that the control can still be satisfied later
+        assert_eq!(
+            convert_results_for_policy_report(&results),
+            convert_results_for_policy_report(&output)
+        );
+        assert!(results_of_rules(&mut results, 2).is_ok());
+
+        let summary = || Recorded::Summary(serde_json::json!({"error": 1, "fail": 1}));
+        assert_eq!(recorded_results(None, &job, &na), Recorded::Nothing);
+        assert_eq!(
+            recorded_results(Some(&other_run), &job, &na),
+            Recorded::Nothing
+        );
+        assert_eq!(recorded_results(Some(&old), &job, &na), summary());
+        na.spec.schedule = Some("@hourly".to_string());
+        assert_eq!(recorded_results(Some(&old), &job, &na), Recorded::Unknown);
+        na.spec.rules.pop();
+        assert_eq!(recorded_results(Some(&current), &job, &na), summary());
+        na.metadata.generation = Some(2);
+        assert_eq!(
+            recorded_results(Some(&current), &job, &na),
+            Recorded::Nothing
+        );
     }
 
     #[test]
