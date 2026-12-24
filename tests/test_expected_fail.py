@@ -325,8 +325,8 @@ def test_postgres_denied_query_passes(query_raises):
     "error",
     [
         psycopg.errors.ReadOnlySqlTransaction("cannot execute INSERT in a read-only transaction"),
-        psycopg.errors.UndefinedTable('relation "secerts" does not exist'),
-        psycopg.errors.SyntaxError('syntax error at or near "slect"'),
+        psycopg.errors.UndefinedTable('relation "missing" does not exist'),
+        psycopg.errors.SyntaxError('syntax error at or near "from"'),
         psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
     ],
 )
