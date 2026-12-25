@@ -34,6 +34,8 @@ class _SourceAddressAdapter(HTTPAdapter):
 
 
 logger = logging.getLogger("netcheck.http")
+# Larger bodies aren't kept, because results have to fit in a Kubernetes object
+MAX_BODY_BYTES = 1024 * 1024
 DEFAULT_HTTP_VALIDATION_RULE = """
 data['status-code'] in [200, 201]
 """
@@ -97,6 +99,18 @@ def validate_http_rule(rule: dict):
         encode_json_body(rule.get("method", "get"), rule.get("headers"), rule["json"])
 
 
+def _read_body(response: requests.Response) -> str | None:
+    """Return the body of a streamed response, or None if it is larger than MAX_BODY_BYTES."""
+    content = bytearray()
+    for chunk in response.iter_content(64 * 1024):
+        content += chunk
+        if len(content) > MAX_BODY_BYTES:
+            return None
+    # `text` picks the encoding, and reads the content from here once it has been consumed
+    response._content = bytes(content)
+    return response.text
+
+
 def http_request_check(
     url,
     method: NetcheckHttpMethod = "get",
@@ -141,6 +155,7 @@ def http_request_check(
         "timeout": test_spec["timeout"],
         "verify": test_spec["verify-tls-cert"],
         "headers": test_spec["headers"],
+        "stream": True,
     }
 
     if encoded_body is not None:
@@ -159,10 +174,15 @@ def http_request_check(
         session.mount("https://", adapter)
 
     try:
-        response = session.request(method, url, **requests_kwargs)
+        with session.request(method, url, **requests_kwargs) as response:
+            body = _read_body(response)
         result_data["status-code"] = response.status_code
         result_data["headers"] = dict(response.headers)
-        result_data["body"] = response.text
+        if body is None:
+            # Without a `body` key, a rule about the body has no answer rather than a wrong one
+            result_data["body-omitted"] = f"larger than {MAX_BODY_BYTES} bytes"
+        else:
+            result_data["body"] = body
         response.raise_for_status()
     except Exception as e:
         logger.debug("Caught exception", exc_info=e)

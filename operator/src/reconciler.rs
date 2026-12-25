@@ -18,6 +18,7 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams};
+use kube::core::error_boundary::{DeserializeGuard, InvalidObject};
 use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
 use tracing::info;
@@ -30,7 +31,8 @@ use crate::control::{
     NAME_RESOLUTION_PROPERTY,
 };
 use crate::crd::{
-    common_labels, CheckStatus, ContextSpec, NetworkAssertion, Rule, StatusCondition,
+    common_labels, CheckStatus, ContextSpec, NetworkAssertion, NetworkAssertionSpec, Rule,
+    StatusCondition,
 };
 use crate::finished_pods::{is_job_label, reset_labels_of_finished_pods};
 use crate::ownership::{
@@ -99,6 +101,9 @@ pub enum ReconcileError {
     #[error("Kubernetes rejected the probe's {kind}: {message}")]
     ProbeRejected { kind: &'static str, message: String },
 
+    #[error("Kubernetes rejected the PolicyReport with the results: {0}")]
+    ReportRejected(String),
+
     #[error("cannot write PolicyReport: {0}")]
     PolicyReportDiscovery(#[from] DiscoveryError),
 }
@@ -117,6 +122,7 @@ impl ReconcileError {
                 | Self::WorkloadNotFound { .. }
                 | Self::UnsupportedWorkload(_)
                 | Self::ProbeRejected { .. }
+                | Self::ReportRejected(_)
         )
     }
 
@@ -138,18 +144,50 @@ impl ReconcileError {
             other => other,
         }
     }
+
+    /// Tell a PolicyReport that the API server will never accept, such as one that
+    /// is too large, apart from errors that say nothing about it.
+    fn or_report_rejected(self) -> Self {
+        match self {
+            // etcd's own limits are reported with code 500.
+            Self::Kube(kube::Error::Api(err))
+                if matches!(err.code, 400 | 413 | 422)
+                    || err.message.contains("too large")
+                    || err.message.contains("larger than max") =>
+            {
+                Self::ReportRejected(err.message.clone())
+            }
+            other => other,
+        }
+    }
 }
 
 /// Main reconcile entry point, called by the kube-rs controller.
 ///
 /// Wraps the inner reconciliation logic so that status conditions are always
 /// updated on the NetworkAssertion, regardless of success or failure.
+///
+/// The guard lets the watch continue if an object can't be deserialized. Without
+/// it, one malformed object in any namespace would stop all of them from being
+/// reconciled.
 pub async fn reconcile(
-    resource: Arc<NetworkAssertion>,
+    resource: Arc<DeserializeGuard<NetworkAssertion>>,
     ctx: Arc<OperatorContext>,
 ) -> Result<Action, ReconcileError> {
     let mut checks = None;
-    let mut result = reconcile_inner(resource.clone(), ctx.clone(), &mut checks).await;
+    let (resource, mut result) = match &resource.0 {
+        Ok(resource) => {
+            let resource = Arc::new(resource.clone());
+            let result = reconcile_inner(resource.clone(), ctx.clone(), &mut checks).await;
+            (resource, result)
+        }
+        Err(invalid) => {
+            let guard = ctx.observability.start_reconcile();
+            guard.record_result("error", "InvalidSpec");
+            let error = ReconcileError::InvalidSpec(describe_invalid_object(invalid));
+            (Arc::new(without_spec(invalid)), Err(error))
+        }
+    };
 
     if let Err(err) = &result {
         if err.invalidates_results() {
@@ -192,6 +230,33 @@ pub async fn reconcile(
     }
 
     result.map(|outcome| outcome.action)
+}
+
+/// The metadata of an object that can't be deserialized, which is enough to report that.
+fn without_spec(invalid: &InvalidObject) -> NetworkAssertion {
+    NetworkAssertion {
+        metadata: invalid.metadata.clone(),
+        spec: NetworkAssertionSpec {
+            rules: Vec::new(),
+            workload_ref: None,
+            schedule: None,
+            context: Vec::new(),
+            template: None,
+            disable_redaction: false,
+        },
+        status: None,
+    }
+}
+
+/// Say what is wrong with an object, without the values that serde quotes from it.
+fn describe_invalid_object(invalid: &InvalidObject) -> String {
+    let error = &invalid.error;
+    let detail = match error.rsplit_once("Expected ") {
+        Some((_, expected)) => format!("a field has the wrong type, expected {expected}"),
+        None if error.starts_with("Missing field") => error.to_lowercase(),
+        None => "a field has an unsupported value".to_string(),
+    };
+    format!("the NetworkAssertion can't be read: {detail}")
 }
 
 /// Outcome of a successful reconciliation, carrying data needed for status.
@@ -399,7 +464,7 @@ async fn check_names(
 
 /// Error policy: determines requeue delay after reconciliation failure.
 pub fn error_policy(
-    _resource: Arc<NetworkAssertion>,
+    _resource: Arc<DeserializeGuard<NetworkAssertion>>,
     error: &ReconcileError,
     _ctx: Arc<OperatorContext>,
 ) -> Action {
@@ -415,6 +480,7 @@ pub fn error_policy(
         ReconcileError::UnsupportedWorkload(_) => Action::requeue(Duration::from_secs(300)),
         // A policy or quota can change without an event for the assertion.
         ReconcileError::ProbeRejected { .. } => Action::requeue(Duration::from_secs(60)),
+        ReconcileError::ReportRejected(_) => Action::requeue(Duration::from_secs(300)),
         // Usually a missing/foreign CRD; give an operator time to install it.
         ReconcileError::PolicyReportDiscovery(_) => Action::requeue(Duration::from_secs(60)),
         _ => Action::requeue(Duration::from_secs(30)),
@@ -544,7 +610,8 @@ async fn update_status_success(
         status_patch["status"]["checks"] = serde_json::to_value(checks)?;
     }
 
-    let na_api: Api<NetworkAssertion> = Api::namespaced(client.clone(), &namespace);
+    let na_api: Api<DeserializeGuard<NetworkAssertion>> =
+        Api::namespaced(client.clone(), &namespace);
     na_api
         .patch_status(&name, &PatchParams::default(), &Patch::Merge(status_patch))
         .await?;
@@ -577,6 +644,7 @@ async fn update_status_error(
         ReconcileError::WorkloadNotFound { .. } => "WorkloadNotFound",
         ReconcileError::UnsupportedWorkload(_) => "UnsupportedWorkload",
         ReconcileError::ProbeRejected { .. } => "ProbeRejected",
+        ReconcileError::ReportRejected(_) => "ReportRejected",
         ReconcileError::PolicyReportDiscovery(_) => "PolicyReportApiUnavailable",
         _ => "ReconcileError",
     };
@@ -594,7 +662,8 @@ async fn update_status_error(
         status_patch["status"]["checks"] = serde_json::to_value(checks)?;
     }
 
-    let na_api: Api<NetworkAssertion> = Api::namespaced(client.clone(), &namespace);
+    let na_api: Api<DeserializeGuard<NetworkAssertion>> =
+        Api::namespaced(client.clone(), &namespace);
     na_api
         .patch_status(&name, &PatchParams::default(), &Patch::Merge(status_patch))
         .await?;
@@ -709,6 +778,8 @@ fn transform_context_for_config(context: &ContextSpec) -> serde_json::Value {
     if context.config_map.is_some() || context.secret.is_some() {
         result["type"] = serde_json::json!("directory");
         result["path"] = serde_json::json!(format!("/mnt/{}", context.name));
+        // The probe keeps values from these out of its results.
+        result["sensitive"] = serde_json::json!(context.secret.is_some());
     } else if let Some(inline) = &context.inline {
         result["type"] = serde_json::json!("inline");
         result["data"] = inline.clone();
@@ -1469,6 +1540,10 @@ fn checks_after_error(
     checks: Option<Vec<CheckStatus>>,
 ) -> Option<Vec<CheckStatus>> {
     let recorded = recorded_checks(na);
+    if matches!(error, ReconcileError::ReportRejected(_)) && checks.is_some() {
+        // Only the report is missing. The run itself has results.
+        return checks;
+    }
     if error.invalidates_results() {
         return Some(checks::after_failure(recorded, &na.spec.rules, None));
     }
@@ -1613,10 +1688,22 @@ async fn process_finished_jobs(
     })
 }
 
+/// The most output to read from a probe pod, which the operator holds in memory.
+/// Output that is cut off here isn't valid JSON, so it can't be taken for results.
+const MAX_LOG_BYTES: i64 = 16 * 1024 * 1024;
+
 pub async fn read_probe_output(pods: &Api<Pod>, pod: &Pod) -> Result<String, ReconcileError> {
     let name = pod.name_any();
     tracing::info!(pod = %name, "processing completed probe pod");
-    let log = pods.logs(&name, &LogParams::default()).await?;
+    let log = pods
+        .logs(
+            &name,
+            &LogParams {
+                limit_bytes: Some(MAX_LOG_BYTES),
+                ..Default::default()
+            },
+        )
+        .await?;
     if log.starts_with("unable to retrieve container logs") {
         return Err(ReconcileError::LogsUnavailable(name));
     }
@@ -1806,8 +1893,14 @@ async fn look_up_control(
 ) -> Result<Verdict, ReconcileError> {
     let client = &ctx.kube_client;
     let namespace = control.namespace.as_deref().unwrap_or(own_namespace);
-    let assertions: Api<NetworkAssertion> = Api::namespaced(client.clone(), namespace);
-    let target = assertions.get_opt(&control.assertion).await?;
+    let assertions: Api<DeserializeGuard<NetworkAssertion>> =
+        Api::namespaced(client.clone(), namespace);
+    // A malformed one can't be a control, and its owner must not be able to keep this
+    // assertion from being judged.
+    let target = assertions
+        .get_opt(&control.assertion)
+        .await?
+        .and_then(|target| target.0.ok());
 
     let name = &control.assertion;
     let is_same_namespace = namespace == own_namespace;
@@ -1902,6 +1995,7 @@ async fn write_policy_report(
         let start = report_results.len() - max_results;
         report_results = report_results.split_off(start);
     }
+    omit_large_details(&mut report_results);
 
     let mut labels = common_labels(&assertion_name);
     labels.insert(
@@ -1944,7 +2038,8 @@ async fn write_policy_report(
         existing.data["results"] = report.data["results"].clone();
         existing.data["summary"] = report.data["summary"].clone();
     })
-    .await?;
+    .await
+    .map_err(ReconcileError::or_report_rejected)?;
 
     tracing::info!(
         assertion = %assertion_name,
@@ -1971,7 +2066,16 @@ async fn report_error(
     let report = reports.get_opt(&na.name_any()).await?;
     if report.is_some_and(|report| is_controlled_by(&report.metadata, &uid)) {
         // Without a time, so that repeating this doesn't change the report.
-        let results = failed_probe_results(&na.spec.rules, &error.to_string(), None);
+        let unknown_rule = [Rule {
+            name: na.name_any(),
+            fields: BTreeMap::new(),
+        }];
+        // A report without any results would look like nothing is wrong.
+        let rules = match na.spec.rules.as_slice() {
+            [] => &unknown_rule,
+            rules => rules,
+        };
+        let results = failed_probe_results(rules, &error.to_string(), None);
         write_policy_report(ctx, na, &namespace, &uid, &results, None).await?;
     }
     Ok(())
@@ -2107,6 +2211,41 @@ fn convert_results_for_policy_report(probe_results: &serde_json::Value) -> Vec<s
     }
 
     results
+}
+
+/// The most that the results in a PolicyReport may take up. etcd refuses requests
+/// over 1.5 MiB, and the rest of the object needs some space too.
+const MAX_REPORT_BYTES: usize = 1024 * 1024;
+
+/// The longest detail to keep once the results are too large.
+const MAX_DETAIL_BYTES: usize = 1024;
+
+/// Take long details, such as a response body, out of results that are too large.
+///
+/// A destination decides how much it sends. That must not keep a result out of the
+/// report, where an earlier one would remain.
+fn omit_large_details(results: &mut [serde_json::Value]) {
+    let size = |value: &serde_json::Value| value.to_string().len();
+    if results.iter().map(size).sum::<usize>() <= MAX_REPORT_BYTES {
+        return;
+    }
+    let omitted = serde_json::json!("(omitted because the results are too large)");
+    for result in results {
+        for key in ["spec", "data"] {
+            let property = &mut result["properties"][key];
+            let mut details = embedded_json(property);
+            for detail in details
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|d| d.values_mut())
+            {
+                if size(detail) > MAX_DETAIL_BYTES {
+                    *detail = omitted.clone();
+                }
+            }
+            *property = serde_json::json!(details.to_string());
+        }
+    }
 }
 
 /// Convert an ISO 8601 timestamp string to Kubernetes meta/v1.Timestamp format.
@@ -2461,6 +2600,83 @@ mod tests {
         assert!(ReconcileError::InvalidSpec(String::new()).invalidates_results());
         let discovery = ReconcileError::PolicyReportDiscovery(DiscoveryError::GroupMissing);
         assert!(!discovery.invalidates_results());
+    }
+
+    #[test]
+    fn malformed_object_is_reported_without_quoting_it() {
+        for (spec, expected) in [
+            (
+                serde_json::json!({"rules": [], "context": "hunter2"}),
+                "expected a sequence",
+            ),
+            (
+                serde_json::json!({"rules": [], "schedule": 5}),
+                "expected a string",
+            ),
+            (serde_json::json!({}), "missing field rules"),
+        ] {
+            let object = serde_json::json!({
+                "apiVersion": "netchecks.io/v1",
+                "kind": "NetworkAssertion",
+                "metadata": {"name": "bad", "namespace": "default", "uid": "u"},
+                "spec": spec,
+            });
+            let guard: DeserializeGuard<NetworkAssertion> = serde_json::from_value(object).unwrap();
+            let invalid = guard.0.unwrap_err();
+            let message = describe_invalid_object(&invalid);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("hunter2"), "{message}");
+
+            let na = without_spec(&invalid);
+            assert_eq!(na.name_any(), "bad");
+            assert_eq!(na.uid().as_deref(), Some("u"));
+        }
+    }
+
+    #[test]
+    fn only_a_refused_report_invalidates_results() {
+        for (code, message, invalidates) in [
+            (500, "etcdserver: request is too large", true),
+            (500, "trying to send message larger than max", true),
+            (413, "", true),
+            (422, "", true),
+            (500, "etcdserver: request timed out", false),
+            (403, "", false),
+            (429, "", false),
+        ] {
+            let status = kube::core::Status::failure(message, "")
+                .with_code(code)
+                .boxed();
+            let err = ReconcileError::Kube(kube::Error::Api(status)).or_report_rejected();
+            assert_eq!(err.invalidates_results(), invalidates, "{code} {message}");
+        }
+    }
+
+    #[test]
+    fn large_details_are_only_omitted_from_large_results() {
+        let results = |size: usize| {
+            convert_results_for_policy_report(&serde_json::json!({"assertions": [{
+                "name": "a",
+                "results": [{
+                    "name": "a",
+                    "status": "fail",
+                    "spec": {"type": "http", "url": "http://example.com"},
+                    "data": {"outcome": "reached", "body": "x".repeat(size)},
+                }],
+            }]}))
+        };
+        let mut small = results(10_000);
+        omit_large_details(&mut small);
+        assert_eq!(small, results(10_000));
+
+        let mut large = results(2_000_000);
+        omit_large_details(&mut large);
+        assert!(serde_json::json!(large).to_string().len() < 2_000);
+        assert_eq!(large[0]["result"], "fail");
+        let data = embedded_json(&large[0]["properties"]["data"]);
+        assert_eq!(data["outcome"], "reached");
+        let spec = embedded_json(&large[0]["properties"]["spec"]);
+        assert_eq!(spec["url"], "http://example.com");
     }
 
     #[test]
@@ -2900,6 +3116,7 @@ mod tests {
         assert_eq!(transformed["name"], "my-config");
         assert_eq!(transformed["type"], "directory");
         assert_eq!(transformed["path"], "/mnt/my-config");
+        assert_eq!(transformed["sensitive"], false);
     }
 
     #[test]
@@ -2914,6 +3131,7 @@ mod tests {
         let transformed = transform_context_for_config(&ctx);
         assert_eq!(transformed["type"], "directory");
         assert_eq!(transformed["path"], "/mnt/my-secret");
+        assert_eq!(transformed["sensitive"], true);
     }
 
     #[test]
@@ -3293,6 +3511,11 @@ mod tests {
         // Found before the PolicyReport couldn't be written
         assert_eq!(
             checks_after_error(&na, &temporary, Some(check("fail"))),
+            Some(check("fail"))
+        );
+        let rejected = ReconcileError::ReportRejected("too large".into());
+        assert_eq!(
+            checks_after_error(&na, &rejected, Some(check("fail"))),
             Some(check("fail"))
         );
         assert_eq!(

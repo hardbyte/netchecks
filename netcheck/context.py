@@ -3,6 +3,7 @@ import logging
 import os
 import re
 
+from netcheck.redaction import RuleContext
 from netcheck.validation import NetcheckConfigError, evaluate_cel_with_context
 
 logger = logging.getLogger("netcheck.context")
@@ -25,7 +26,10 @@ def evaluate_template(template: str, context: dict) -> str:
     Returns:
         str: The evaluated result converted to string.
     """
-    return str(evaluate_cel_with_context(context, template))
+    value = evaluate_cel_with_context(context, template)
+    if isinstance(context, RuleContext):
+        context.record(template, value)
+    return str(value)
 
 
 def replace_template_in_string(s: str, evaluation_context: dict) -> str:
@@ -79,10 +83,13 @@ def replace_template(original: dict, evaluation_context: dict):
 
 def _evaluate_json_template(template: str, evaluation_context: dict):
     try:
-        return evaluate_cel_with_context(evaluation_context, template, strict=True)
+        value = evaluate_cel_with_context(evaluation_context, template, strict=True)
     except (ValueError, RuntimeError, LookupError, TypeError, ArithmeticError):
         # The underlying error can quote context values, so report only the expression.
         raise NetcheckConfigError(f"Could not evaluate template '{{{{ {template} }}}}' in a JSON request body") from None
+    if isinstance(evaluation_context, RuleContext):
+        evaluation_context.record(template, value)
+    return value
 
 
 def _interpolate_json_templates(s: str, evaluation_context: dict) -> str:

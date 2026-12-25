@@ -34,6 +34,14 @@
 - **The NetworkAssertion CRD now validates `spec.rules`.** At least one rule is required, each with a `name` and a supported `type`, and `expected` must be `pass`, `fail` or a template. Existing objects that break these rules stay in the cluster and still get status updates, but have to be corrected before they can be changed. Find them before upgrading, since GitOps tools will fail to sync them.
 - **Probe pods no longer mount the token of their service account**, which they never used. Cloud identities tied to the service account still work.
 - **The operator pod drops all capabilities and uses the `RuntimeDefault` seccomp profile.** To change that, set `operator.securityContext` and `operator.podSecurityContext`.
+- **HTTP response bodies over 1 MiB are no longer in results.** `data['body-omitted']` is set instead of `data.body`, so a pattern that reads the body of such a response is `error`.
+- **A malformed `NetworkAssertion` no longer stops the others from being reconciled.** It gets the reason `InvalidSpec`, and the CRD now also validates `schedule`, `context` and `disableRedaction`.
+
+### Security
+
+- Values that a rule takes from a Secret are now redacted wherever a check repeats them: in URLs, queries, validation patterns, rule names, errors, and responses that echo the request. So are the password in a URL and credentials in request headers. The host and port of a destination stay visible. Results from before the upgrade can still contain such values until the next run, and so can the logs of old probe pods.
+- A destination could keep an earlier `pass` in the PolicyReport by sending a response that was too large to store. Long details are now left out, and if Kubernetes refuses a report anyway, its results become `error`.
+- One `NetworkAssertion` with a field of the wrong type, in any namespace, could stop the operator from reconciling all of them. The operator also logged the contents of every `NetworkAssertion` when that happened.
 
 ### CLI
 

@@ -20,6 +20,7 @@ from netcheck.checks.postgres import (
 )
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE, tcp_check
 from netcheck.context import LazyFileLoadingDict, replace_json_template, replace_template
+from netcheck.redaction import Redactor, RuleContext, credentials_of_rule
 from netcheck.validation import NetcheckConfigError, RuleEvaluation, evaluate_validation_rule, validate_pattern
 from netcheck.version import NETCHECK_VERSION, OUTPUT_JSON_VERSION
 
@@ -114,8 +115,11 @@ def run_from_config(
     }
 
     # Load optional external contexts from the config
-    context = {}
+    context = RuleContext()
     for c in netchecks_config.get("contexts", []):
+        # The operator says which contexts are Secrets. Without that, any directory could be one.
+        if c.get("sensitive", c["type"] == "directory"):
+            context.sensitive_names.add(c["name"])
         if c["type"] == "file":
             # load the file at "path", parse it as JSON,
             # then add it to the context using its "name" as the key
@@ -124,6 +128,8 @@ def run_from_config(
         elif c["type"] == "inline":
             # Inline contexts are processed for CEL templates
             inline_context = c["data"]
+            if context.uses_sensitive(json.dumps(inline_context)):
+                context.sensitive_names.add(c["name"])
             inline_context = replace_template(inline_context, context)
             context[c["name"]] = inline_context
         elif c["type"] == "directory":
@@ -181,7 +187,8 @@ def run_from_config(
         for rule in assertion["rules"]:
             assertion_results.append(run_rule(rule))
 
-        overall_results["assertions"].append({"name": assertion["name"], "results": assertion_results})
+        name = assertion["name"] if include_context else Redactor(context.secrets).redact(assertion["name"])
+        overall_results["assertions"].append({"name": name, "results": assertion_results})
 
     if recheck_delay:
         _repeat_blocked_checks(netchecks_config, overall_results, run_rule, recheck_delay)
@@ -336,6 +343,16 @@ def check_individual_assertion(
         # The error quotes the header, which often comes from a Secret
         if test_detail["data"].get("exception-type") == "InvalidHeader":
             test_detail["data"]["exception"] = "InvalidHeader (details REDACTED)"
+        # The connection string couldn't be parsed, and the error quotes the part with the problem
+        if (
+            test_type in _POSTGRES_TYPES
+            and test_detail["data"].get("exception-type") == "ProgrammingError"
+            and "sqlstate" not in test_detail["data"]
+        ):
+            test_detail["data"]["exception"] = "ProgrammingError (details REDACTED)"
+
+        secrets = getattr(validation_context, "secrets", set()) | credentials_of_rule(test_config)
+        test_detail = Redactor(secrets).redact_result(test_detail)
 
     # A response can echo the request body, so both are redacted together
     if not include_payload and "json" in test_detail["spec"]:

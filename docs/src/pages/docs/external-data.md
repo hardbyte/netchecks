@@ -224,6 +224,11 @@ By default, contexts are not included in the PolicyReport. This is to because th
 sensitive information such as passwords or tokens. You can disable this
 redaction for debugging purposes by setting `disableRedaction: true` in the `spec` section of the NetworkAssertion.
 
+Values that a rule takes from a Secret are also replaced with `REDACTED` where a check repeats them, for example in a
+URL or in a response that echoes a header. Two things are still visible: the host and port of the destination, because
+they say what was checked, and values shorter than 4 characters. A response that contains a transformed value, such as a
+hash of a token, isn't recognized either.
+
 
 Note that limiting which keys are projected from the Secret or ConfigMap is also a good way to
 limit the amount of sensitive data that is exposed to the Pod carrying out the test.

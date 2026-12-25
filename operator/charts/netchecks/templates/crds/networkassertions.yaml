@@ -82,6 +82,23 @@ spec:
                         anyOf:
                           - enum: [pass, fail]
                           - pattern: '\{\{.*\}\}'
+                schedule:
+                  description: Cron schedule. Without one, the checks run once.
+                  type: string
+                  nullable: true
+                disableRedaction:
+                  description: Show the values of contexts and other sensitive fields in results.
+                  type: boolean
+                context:
+                  description: Data that rules can use in templates and validation patterns.
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                    required: [name]
+                    properties:
+                      name:
+                        type: string
                 workloadRef:
                   type: object
                   description: >-
