@@ -28,7 +28,7 @@ use crate::crd::common_labels;
 use crate::finished_pods::reset_labels_of_job;
 use crate::matrix::{
     judge, parse_probe_output, probe_config, short_hash, spec_hash, Cell, CellResult, Declared,
-    MatrixCondition, NetworkMatrix, NetworkMatrixSpec, NetworkMatrixStatus, Round, Source,
+    MatrixCondition, NetworkMatrix, NetworkMatrixSpec, NetworkMatrixStatus, Outcome, Round, Source,
     SourceResult, Summary,
 };
 use crate::ownership::{create_owned, delete_owned, jobs_controlled_by, pods_of_job, write_owned};
@@ -344,20 +344,24 @@ fn judge_conditions(
         condition("Ready", "False", "SourcesFailed", message)
     };
 
-    let undeclared = match summary.warn {
-        0 if failed.is_empty() => condition(
+    let unknown = cells.iter().filter(|cell| {
+        let outcome = cell.observation.map(|observation| observation.outcome);
+        cell.declared == Declared::Nothing && matches!(outcome, None | Some(Outcome::Inconclusive))
+    });
+    let undeclared = match (summary.warn, unknown.count()) {
+        (0, 0) => condition(
             "UndeclaredAccess",
             "False",
             "NoneFound",
             "No source reached a destination without this being declared.".into(),
         ),
-        0 => condition(
+        (0, unknown) => condition(
             "UndeclaredAccess",
             "Unknown",
-            "SourcesFailed",
-            "Not every source has results from the last round.".into(),
+            "ChecksInconclusive",
+            format!("{unknown} checks don't show whether a source can reach a destination."),
         ),
-        count => condition(
+        (count, _) => condition(
             "UndeclaredAccess",
             "True",
             "AccessFound",
@@ -888,7 +892,6 @@ mod tests {
 
     use super::*;
     use crate::matrix::tests::{observed, spec};
-    use crate::matrix::Outcome;
 
     fn time(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
@@ -1123,6 +1126,29 @@ mod tests {
             ["False", "Unknown", "Unknown"]
         );
         assert_eq!(conditions(Outcome::Reached), ["False", "Unknown", "True"]);
+    }
+
+    #[test]
+    fn inconclusive_checks_do_not_rule_out_undeclared_access() {
+        let mut spec = spec();
+        let status = |spec: &NetworkMatrixSpec, outcome| {
+            let results = [
+                observed(&[outcome, Outcome::Blocked]),
+                observed(&[Outcome::Blocked, Outcome::Blocked]),
+            ];
+            let conditions = judge_conditions(spec, &results, &judge(spec, &results));
+            let undeclared = conditions
+                .into_iter()
+                .find(|condition| condition.condition_type == "UndeclaredAccess");
+            undeclared.unwrap().status
+        };
+        assert_eq!(status(&spec, Outcome::Blocked), "False");
+        assert_eq!(status(&spec, Outcome::Inconclusive), "Unknown");
+        assert_eq!(status(&spec, Outcome::Reached), "True");
+
+        // `Verified` covers access that is declared.
+        spec.destinations[0].deny_from = vec!["storefront".into()];
+        assert_eq!(status(&spec, Outcome::Inconclusive), "False");
     }
 
     #[test]

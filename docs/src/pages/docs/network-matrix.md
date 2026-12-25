@@ -200,7 +200,7 @@ the next round, so a matrix without a schedule keeps the `error` until you chang
 | --- | --- |
 | `Ready` | `True` if the last round has results for every source. `False` if some have none, the schedule is invalid or the report can't be written. `Unknown` before the first round of a new or changed matrix has finished |
 | `Verified` | `True` if every declared check passed. `False` if one failed. `Unknown` if none failed but some are an `error`, or if nothing is declared |
-| `UndeclaredAccess` | `True` if a source reached a destination and nothing declares whether it should. `Unknown` if none did, but some sources have no results |
+| `UndeclaredAccess` | `True` if a source reached a destination and nothing declares whether it should. `Unknown` if none did, but some of these checks have no result or were inconclusive, for example because the name didn't resolve |
 | `SourcesComplete` | `True` if every Deployment, StatefulSet and DaemonSet in the namespaces of the sources is a source, except those that use the host's network. Updated at the end of each round |
 
 `status.summary` has the number of results of each kind in the last round.
