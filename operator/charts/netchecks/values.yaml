@@ -71,13 +71,18 @@ operator:
 
   podAnnotations: {}
 
-  podSecurityContext: {}
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
 
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
     runAsNonRoot: true
     runAsUser: 65534
+    capabilities:
+      drop:
+        - ALL
 
   service:
     type: ClusterIP

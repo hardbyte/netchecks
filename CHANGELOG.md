@@ -33,6 +33,9 @@
 - **`expected: pass` on an `http` or `tcp` rule is now `error` if the check was inconclusive**, even though the pattern is true. `data.connected == false` used to pass for a hostname that doesn't resolve. If the pattern should decide, make its result depend on `data.outcome`, for example `data.outcome == 'blocked'`. This also affects patterns that match a DNS error or a read timeout in `data.error`, `data.exception` or `data['exception-type']`: add `&& data.outcome == 'inconclusive'` to those.
 - **The NetworkAssertion CRD now validates `spec.rules`.** At least one rule is required, each with a `name` and a supported `type`, and `expected` must be `pass`, `fail` or a template. Existing objects that break these rules stay in the cluster and still get status updates, but have to be corrected before they can be changed. Find them before upgrading, since GitOps tools will fail to sync them.
 
+- **Probe pods no longer mount the token of their service account**, which they never used. Cloud identities tied to the service account still work.
+- **The operator pod drops all capabilities and uses the `RuntimeDefault` seccomp profile.** To change that, set `operator.securityContext` and `operator.podSecurityContext`.
+
 ### CLI
 
 - `netcheck run --exit-code` exits with code 3 if any rule has the status `fail` or `error`, or if there were no rules to run, for use in CI. Without it, the exit code is still 0 once all checks have run.
