@@ -277,6 +277,17 @@ spec:
                     specHash:
                       description: Identifies the sources and destinations that the round is for.
                       type: string
+                nextRoundTime:
+                  description: >-
+                    When the next round is due, or when the one that is running started. If this is
+                    long ago, the matrix isn't being checked anymore.
+                  type: string
+                  format: date-time
+                lastRunRequest:
+                  description: >-
+                    Value of the annotation netchecks.io/run-requested-at when the latest round
+                    started. Another value starts a new round.
+                  type: string
                 summary:
                   description: Number of checks in the last round by result.
                   type: object
