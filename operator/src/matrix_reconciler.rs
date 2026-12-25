@@ -707,11 +707,6 @@ fn build_job(
             CONFIG_ANNOTATION.to_string(),
             probe_config(&matrix.spec).to_string(),
         );
-    if let Some(spec) = &mut template.spec {
-        // Network policies can depend on the name of the service account, but
-        // nothing in the probe needs its token.
-        spec.automount_service_account_token = Some(false);
-    }
 
     Ok(Job {
         metadata: ObjectMeta {
