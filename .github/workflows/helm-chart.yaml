@@ -30,9 +30,15 @@ jobs:
         run: |
           helm repo add policy-reporter https://kyverno.github.io/policy-reporter
 
+      # The chart version has to be higher than in the last release, not than on
+      # main, where it's already raised for the next one. ct only compares with a
+      # remote branch, so give it a local ref that points to the release.
       - name: Run Helm Chart lint
         run: |
+          release=$(git describe --tags --abbrev=0 --match 'v*')
+          echo "Comparing with $release"
+          git update-ref refs/remotes/origin/last-release "$release^{commit}"
           ct lint \
-                  --target-branch=main \
+                  --target-branch=last-release \
                   --validate-maintainers=true \
                   --chart-dirs operator/charts

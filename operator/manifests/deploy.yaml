@@ -3037,11 +3037,15 @@ spec:
     spec:
       serviceAccountName: netcheck-operator
       securityContext:
-        {}
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: netchecks
           securityContext:
             allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
             readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 65534
