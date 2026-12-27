@@ -4,19 +4,16 @@
 //! disappears with the assertion. The metrics in [`crate::observability`] are
 //! read from it.
 
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::crd::{CheckResult, CheckStatus, NetworkAssertion, Rule};
 
 /// What one run says about one rule.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Observation {
     result: CheckResult,
-    started_at: Option<DateTime<Utc>>,
-    /// Absent if it isn't known whether the check ran, such as when its pod
-    /// couldn't start.
-    finished_at: Option<DateTime<Utc>>,
+    duration_seconds: Option<f64>,
 }
 
 impl Observation {
@@ -28,34 +25,35 @@ impl Observation {
                 Some("error") => CheckResult::Error,
                 _ => CheckResult::Unknown,
             },
-            started_at: result_timestamp(result, "startTimestamp"),
-            finished_at: result_timestamp(result, "endTimestamp"),
+            duration_seconds: duration_seconds(result),
         }
     }
 
     fn worst(self, other: Self) -> Self {
         Self {
             result: self.result.max(other.result),
-            started_at: self.started_at.into_iter().chain(other.started_at).min(),
-            finished_at: self.finished_at.max(other.finished_at),
+            duration_seconds: match (self.duration_seconds, other.duration_seconds) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
         }
     }
 }
 
-/// Read a timestamp from a result's `data`.
-///
-/// Truncated to the precision that `status.checks` stores, so that a run
-/// compares equal to its own stored state.
-pub fn result_timestamp(result: &Value, field: &str) -> Option<DateTime<Utc>> {
-    let timestamp = result["data"][field].as_str()?;
-    let parsed = DateTime::parse_from_rfc3339(timestamp).ok()?;
-    Some(parsed.with_timezone(&Utc).trunc_subsecs(3))
+/// How long a check took, from the times in its result.
+pub fn duration_seconds(result: &Value) -> Option<f64> {
+    let time = |field: &str| {
+        let timestamp = result["data"][field].as_str()?;
+        DateTime::parse_from_rfc3339(timestamp).ok()
+    };
+    let duration = time("endTimestamp")? - time("startTimestamp")?;
+    Some(duration.num_milliseconds() as f64 / 1000.0)
 }
 
 /// Whether a run is newer than the one already recorded for this rule.
 ///
 /// Every reconcile reads the latest finished run again, so most of the time
-/// it isn't.
+/// it isn't. `finished_at` is when the run's Job finished.
 pub fn is_new_run(recorded: &[CheckStatus], rule: &str, finished_at: DateTime<Utc>) -> bool {
     recorded
         .iter()
@@ -67,19 +65,23 @@ pub fn is_new_run(recorded: &[CheckStatus], rule: &str, finished_at: DateTime<Ut
 /// Apply the results of a run, which has one for each rule and in the same order.
 ///
 /// The names in the results aren't used, because the probe fills in any
-/// templates in them. All times come from the run, so applying it again changes
-/// nothing.
+/// templates in them.
+///
+/// `finished_at` is when the run's Job finished. Unlike the times in the results,
+/// which come from the clocks of different nodes, it puts runs in the right order.
+/// Applying the same run again changes nothing, unless its results changed.
 pub fn after_results(
     recorded: &[CheckStatus],
     rules: &[Rule],
     probe_results: &Value,
+    finished_at: Option<DateTime<Utc>>,
 ) -> Vec<CheckStatus> {
     let results = probe_results["assertions"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|assertion| Some(Observation::of(&assertion["results"][0])));
-    update(recorded, rules, results)
+    update(recorded, rules, results, finished_at)
 }
 
 /// Mark every rule as an error, because there are no results to use.
@@ -92,10 +94,9 @@ pub fn after_failure(
 ) -> Vec<CheckStatus> {
     let error = Observation {
         result: CheckResult::Error,
-        started_at: None,
-        finished_at: ran_at,
+        duration_seconds: None,
     };
-    update(recorded, rules, rules.iter().map(|_| Some(error.clone())))
+    update(recorded, rules, rules.iter().map(|_| Some(error)), ran_at)
 }
 
 /// Withdraw every result, because the current spec hasn't completed a run.
@@ -115,7 +116,7 @@ pub fn without_results(recorded: &[CheckStatus], rules: &[Rule]) -> Vec<CheckSta
 /// Rules that were removed are dropped, which bounds the entries, and the metric
 /// labels made from them, to configured names. New rules have never completed.
 fn current(recorded: &[CheckStatus], rules: &[Rule]) -> Vec<CheckStatus> {
-    update(recorded, rules, rules.iter().map(|_| None))
+    update(recorded, rules, rules.iter().map(|_| None), None)
 }
 
 /// Apply what a run says about each rule to the recorded state.
@@ -126,6 +127,7 @@ fn update(
     recorded: &[CheckStatus],
     rules: &[Rule],
     observations: impl IntoIterator<Item = Option<Observation>>,
+    ran_at: Option<DateTime<Utc>>,
 ) -> Vec<CheckStatus> {
     let mut by_name: Vec<(&str, Option<Observation>)> = Vec::with_capacity(rules.len());
     let mut observations = observations.into_iter();
@@ -150,15 +152,23 @@ fn update(
                 .cloned()
                 .unwrap_or_else(|| CheckStatus::never_completed(name));
             match observation {
-                Some(observation) => apply(check, observation),
+                Some(observation) => apply(check, observation, ran_at),
                 None => check,
             }
         })
         .collect()
 }
 
-fn apply(recorded: CheckStatus, observed: Observation) -> CheckStatus {
-    let Some(finished_at) = observed.finished_at else {
+/// Apply what one run says to the recorded state of a rule.
+///
+/// `ran_at` is absent if it isn't known whether the check ran, such as when its
+/// pod couldn't start.
+fn apply(
+    recorded: CheckStatus,
+    observed: Observation,
+    ran_at: Option<DateTime<Utc>>,
+) -> CheckStatus {
+    let Some(ran_at) = ran_at else {
         return CheckStatus {
             result: observed.result,
             ..recorded
@@ -167,21 +177,28 @@ fn apply(recorded: CheckStatus, observed: Observation) -> CheckStatus {
     // The newest Job may have been deleted, leaving an older run as the latest.
     if recorded
         .last_run_time
-        .is_some_and(|last_run| finished_at < last_run)
+        .is_some_and(|last_run| ran_at < last_run)
     {
         return recorded;
     }
+    // A control can change the result of a run that is already recorded.
+    let earlier_success = if recorded.last_success_time == Some(ran_at) {
+        recorded.previous_success_time
+    } else {
+        recorded.last_success_time
+    };
+    let passed = observed.result == CheckResult::Pass;
     CheckStatus {
         name: recorded.name,
         result: observed.result,
-        last_run_time: Some(finished_at),
-        last_success_time: match observed.result {
-            CheckResult::Pass => Some(finished_at),
-            _ => recorded.last_success_time,
+        last_run_time: Some(ran_at),
+        last_success_time: if passed {
+            Some(ran_at)
+        } else {
+            earlier_success
         },
-        last_duration_seconds: observed
-            .started_at
-            .map(|started_at| (finished_at - started_at).num_milliseconds() as f64 / 1000.0),
+        previous_success_time: earlier_success.filter(|_| passed),
+        last_duration_seconds: observed.duration_seconds,
     }
 }
 
@@ -228,27 +245,33 @@ mod tests {
         format!("2026-01-01T00:{minute:02}:02Z").parse().unwrap()
     }
 
-    /// Output of a run at the given minute that took two seconds.
-    fn run(minute: u32, results: &[&str]) -> Value {
+    /// Results that took two seconds, by a clock that is a year ahead.
+    fn results(results: &[&str]) -> Value {
         let assertions: Vec<Value> = results
             .iter()
             .map(|status| {
                 json!({"name": "reported", "results": [{"status": status, "data": {
-                    "startTimestamp": format!("2026-01-01T00:{minute:02}:00.000000+00:00"),
-                    "endTimestamp": format!("2026-01-01T00:{minute:02}:02.000400+00:00"),
+                    "startTimestamp": "2027-01-01T00:00:00.000000+00:00",
+                    "endTimestamp": "2027-01-01T00:00:02.000400+00:00",
                 }}]})
             })
             .collect();
         json!({"assertions": assertions})
     }
 
-    fn update(recorded: &[CheckStatus], results: &Value) -> Vec<CheckStatus> {
-        after_results(recorded, &rules(&["a"]), results)
+    /// Apply a run of one rule that finished at the given minute.
+    fn run(recorded: &[CheckStatus], minute: u32, result: &str) -> Vec<CheckStatus> {
+        after_results(
+            recorded,
+            &rules(&["a"]),
+            &results(&[result]),
+            Some(time(minute)),
+        )
     }
 
     #[test]
     fn pass_fail_pass_then_missed_schedule() {
-        let passed = update(&[], &run(0, &["pass"]));
+        let passed = run(&[], 0, "pass");
         assert_eq!(
             passed,
             [CheckStatus {
@@ -256,32 +279,50 @@ mod tests {
                 result: CheckResult::Pass,
                 last_run_time: Some(time(0)),
                 last_success_time: Some(time(0)),
+                previous_success_time: None,
                 last_duration_seconds: Some(2.0),
             }]
         );
 
-        let failed = update(&passed, &run(1, &["fail"]));
+        let failed = run(&passed, 1, "fail");
         assert_eq!(failed[0].result, CheckResult::Fail);
         assert_eq!(failed[0].last_run_time, Some(time(1)));
         assert_eq!(failed[0].last_success_time, Some(time(0)));
 
-        let recovered = update(&failed, &run(2, &["pass"]));
+        let recovered = run(&failed, 2, "pass");
         assert_eq!(recovered[0].result, CheckResult::Pass);
         assert_eq!(recovered[0].last_success_time, Some(time(2)));
 
         // Nothing new ran: reconciling the same run leaves the times alone.
-        assert_eq!(update(&recovered, &run(2, &["pass"])), recovered);
+        assert_eq!(run(&recovered, 2, "pass"), recovered);
+    }
+
+    #[test]
+    fn withdrawn_pass_does_not_count_as_a_success() {
+        let first = run(&[], 0, "pass");
+        let second = run(&first, 5, "pass");
+        assert_eq!(second[0].last_success_time, Some(time(5)));
+
+        let withdrawn = run(&second, 5, "error");
+        assert_eq!(withdrawn[0].result, CheckResult::Error);
+        assert_eq!(withdrawn[0].last_run_time, Some(time(5)));
+        assert_eq!(withdrawn[0].last_success_time, Some(time(0)));
+        assert_eq!(run(&withdrawn, 5, "error"), withdrawn);
+        assert_eq!(run(&withdrawn, 5, "pass"), second);
+
+        let only_pass_withdrawn = run(&first, 0, "error");
+        assert_eq!(only_pass_withdrawn[0].last_success_time, None);
     }
 
     #[test]
     fn older_run_does_not_replace_a_newer_one() {
-        let failed = update(&[], &run(5, &["fail"]));
-        assert_eq!(update(&failed, &run(4, &["pass"])), failed);
+        let failed = run(&[], 5, "fail");
+        assert_eq!(run(&failed, 4, "pass"), failed);
     }
 
     #[test]
     fn crashed_probe_counts_as_a_run_without_a_duration() {
-        let passed = update(&[], &run(0, &["pass"]));
+        let passed = run(&[], 0, "pass");
         assert_eq!(
             after_failure(&passed, &rules(&["a"]), Some(time(3))),
             [CheckStatus {
@@ -295,7 +336,7 @@ mod tests {
 
     #[test]
     fn failure_without_a_run_keeps_the_times() {
-        let passed = update(&[], &run(0, &["pass"]));
+        let passed = run(&[], 0, "pass");
         let stuck = after_failure(&passed, &rules(&["a"]), None);
         assert_eq!(
             stuck,
@@ -304,14 +345,14 @@ mod tests {
                 ..passed[0].clone()
             }]
         );
-        let recovered = update(&stuck, &run(10, &["pass"]));
+        let recovered = run(&stuck, 10, "pass");
         assert_eq!(recovered[0].result, CheckResult::Pass);
         assert_eq!(recovered[0].last_success_time, Some(time(10)));
     }
 
     #[test]
     fn edited_spec_withdraws_results_but_not_times() {
-        let passed = update(&[], &run(0, &["pass"]));
+        let passed = run(&[], 0, "pass");
         assert_eq!(
             without_results(&passed, &rules(&["a", "new"])),
             [
@@ -326,8 +367,13 @@ mod tests {
 
     #[test]
     fn duplicate_rule_names_report_the_worst_result() {
-        for results in [["pass", "fail", "error"], ["fail", "error", "pass"]] {
-            let checks = after_results(&[], &rules(&["a", "a", "a"]), &run(0, &results));
+        for statuses in [["pass", "fail", "error"], ["fail", "error", "pass"]] {
+            let checks = after_results(
+                &[],
+                &rules(&["a", "a", "a"]),
+                &self::results(&statuses),
+                Some(time(0)),
+            );
             assert_eq!(checks.len(), 1);
             assert_eq!(checks[0].result, CheckResult::Fail);
             assert_eq!(checks[0].last_success_time, None);
@@ -336,12 +382,13 @@ mod tests {
 
     #[test]
     fn results_are_matched_by_position_and_named_after_the_spec() {
-        let recorded = update(&[], &run(0, &["pass"]));
-        // `run` reports other names than the spec, like a filled in template
+        let recorded = run(&[], 0, "pass");
+        // `results` reports other names than the spec, like a filled in template
         let checks = after_results(
             &recorded,
             &rules(&["{{ token }}", "b"]),
-            &run(1, &["pass", "fail"]),
+            &results(&["pass", "fail"]),
+            Some(time(1)),
         );
         let summary: Vec<_> = checks.iter().map(|c| (c.name.as_str(), c.result)).collect();
         assert_eq!(
@@ -351,15 +398,11 @@ mod tests {
     }
 
     #[test]
-    fn new_run_is_detected_at_stored_precision() {
-        let results = run(3, &["pass"]);
-        let finished_at =
-            result_timestamp(&results["assertions"][0]["results"][0], "endTimestamp").unwrap();
-        assert!(is_new_run(&[], "a", finished_at));
-
-        let stored = serde_json::to_value(update(&[], &results)).unwrap();
+    fn stored_run_is_not_new() {
+        assert!(is_new_run(&[], "a", time(3)));
+        let stored = serde_json::to_value(run(&[], 3, "pass")).unwrap();
         let stored: Vec<CheckStatus> = serde_json::from_value(stored).unwrap();
-        assert!(!is_new_run(&stored, "a", finished_at));
+        assert!(!is_new_run(&stored, "a", time(3)));
         assert!(is_new_run(&stored, "a", time(4)));
     }
 
@@ -370,7 +413,7 @@ mod tests {
             "kind": "NetworkAssertion",
             "metadata": {"name": "na", "namespace": "ns"},
             "spec": {"schedule": "@hourly", "rules": [{"name": "a"}, {"name": "new"}]},
-            "status": {"checks": update(&[], &run(0, &["pass"]))},
+            "status": {"checks": run(&[], 0, "pass")},
         }))
         .unwrap();
 

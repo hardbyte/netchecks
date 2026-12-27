@@ -216,7 +216,8 @@ def test_scheduled_probe_that_cannot_start_ends_as_an_error(netchecks, k8s_names
     kubectl("apply -f -", [settings, assertion])
     wait_for_reason(k8s_namespace, name, "Progressing")
     kubectl(f"create job {name}-one -n {k8s_namespace} --from=cronjob/{name}")
-    wait_for_reason(k8s_namespace, name, "ProbeComplete")
+    [passed] = wait_for_reason(k8s_namespace, name, "ProbeComplete")["checks"]
+    assert passed["result"] == "pass"
 
     # The pod can't start without the ConfigMap that it mounts
     kubectl("delete -f -", settings)
@@ -227,6 +228,8 @@ def test_scheduled_probe_that_cannot_start_ends_as_an_error(netchecks, k8s_names
     status = wait_for_reason(k8s_namespace, name, "ProbeFailed")
     assert status["summary"] == {"error": 1}
     assert "didn't finish in time" in status["conditions"][0]["message"]
+    # Nothing shows that the check ran, so its times don't change
+    assert status["checks"] == [{**passed, "result": "error"}]
     assert get(k8s_namespace, f"policyreport/{name}")["summary"] == {"error": 1}
 
     kubectl("delete --timeout=30s -f -", assertion)

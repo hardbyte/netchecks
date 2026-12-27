@@ -129,13 +129,18 @@ pub struct CheckStatus {
     /// Result of the latest run.
     pub result: CheckResult,
 
-    /// When the rule was last checked, or its probe crashed.
+    /// When the probe that last checked the rule finished or crashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_time: Option<DateTime<Utc>>,
 
     /// When the rule last passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success_time: Option<DateTime<Utc>>,
+
+    /// When the rule passed before that, if it passed in its last run. A control
+    /// can still withdraw that pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_success_time: Option<DateTime<Utc>>,
 
     /// How long the check took in its last run. Absent if the probe crashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +154,7 @@ impl CheckStatus {
             result: CheckResult::Unknown,
             last_run_time: None,
             last_success_time: None,
+            previous_success_time: None,
             last_duration_seconds: None,
         }
     }

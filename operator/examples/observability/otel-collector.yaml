@@ -24,6 +24,9 @@ data:
         protocols:
           grpc:
             endpoint: 0.0.0.0:4317
+            # The operator sends all its metrics at once, and thousands of
+            # rules don't fit in the default of 4 MiB.
+            max_recv_msg_size_mib: 32
           http:
             endpoint: 0.0.0.0:4318
 

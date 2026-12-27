@@ -187,8 +187,8 @@ groups:
                   reducer: { type: last, params: [] }
                   evaluator: { type: gt, params: [5000] }
 
-      - uid: netchecks_probe_p95_slow
-        title: "netchecks probe p95 > 30s"
+      - uid: netchecks_check_slow
+        title: "netchecks check took > 30s"
         condition: "C"
         for: 15m
         noDataState: OK
@@ -197,12 +197,12 @@ groups:
           severity: warning
           owner: netchecks
         annotations:
-          summary: "Probe p95 duration is above 30s for {{ $labels.type }}"
+          summary: "Check {{ $labels.rule }} of {{ $labels.assertion_namespace }}/{{ $labels.name }} took more than 30s"
           description: |
-            Probes of type {{ $labels.type }} are taking >30s at the 95th
-            percentile over the last 10 minutes. This usually indicates a
+            The check took >30s in its last run. This usually indicates a
             failing target that's hanging until timeout — check the
-            corresponding NetworkAssertion's PolicyReport.
+            PolicyReport {{ $labels.name }} in the namespace
+            {{ $labels.assertion_namespace }}.
         data:
           - refId: A
             relativeTimeRange: { from: 600, to: 0 }
@@ -211,8 +211,8 @@ groups:
               refId: A
               datasource: { type: prometheus, uid: DS_PROMETHEUS }
               expr: |
-                histogram_quantile(0.95,
-                  sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket[10m]))
+                max by (assertion_namespace, name, rule) (
+                  netchecks_check_last_duration_seconds
                 )
               instant: true
               intervalMs: 1000

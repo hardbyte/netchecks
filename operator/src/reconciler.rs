@@ -22,7 +22,7 @@ use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
 use tracing::info;
 
-use crate::checks::{self, is_new_run, result_timestamp};
+use crate::checks::{self, duration_seconds, is_new_run};
 use crate::context::{DiscoveryError, OperatorConfig, OperatorContext};
 use crate::control::{
     accepted_earlier, allows_control_from, check_control, embedded_json, recheck_after,
@@ -148,7 +148,8 @@ pub async fn reconcile(
     resource: Arc<NetworkAssertion>,
     ctx: Arc<OperatorContext>,
 ) -> Result<Action, ReconcileError> {
-    let mut result = reconcile_inner(resource.clone(), ctx.clone()).await;
+    let mut checks = None;
+    let mut result = reconcile_inner(resource.clone(), ctx.clone(), &mut checks).await;
 
     if let Err(err) = &result {
         if err.invalidates_results() {
@@ -180,8 +181,11 @@ pub async fn reconcile(
 
     // Update status conditions on the NetworkAssertion — best effort.
     let status_update = match &result {
-        Ok(outcome) => update_status_success(&ctx.kube_client, &resource, outcome).await,
-        Err(err) => update_status_error(&ctx.kube_client, &resource, err).await,
+        Ok(outcome) => update_status_success(&ctx.kube_client, &resource, outcome, checks).await,
+        Err(err) => {
+            let checks = checks_after_error(&resource, err, checks);
+            update_status_error(&ctx.kube_client, &resource, err, checks).await
+        }
     };
     if let Err(status_err) = status_update {
         tracing::warn!(%status_err, "failed to update NetworkAssertion status");
@@ -195,7 +199,6 @@ struct ReconcileOutcome {
     action: Action,
     job_name: String,
     probe: ProbeState,
-    checks: Vec<CheckStatus>,
 }
 
 /// What the probe Jobs of an assertion currently say about it.
@@ -219,9 +222,12 @@ enum ProbeState {
 }
 
 /// Inner reconciliation logic.
+///
+/// Sets `checks` once the state of each rule is known, also if a later step fails.
 async fn reconcile_inner(
     resource: Arc<NetworkAssertion>,
     ctx: Arc<OperatorContext>,
+    checks: &mut Option<Vec<CheckStatus>>,
 ) -> Result<ReconcileOutcome, ReconcileError> {
     let name = resource.name_any();
     let namespace = resource
@@ -309,8 +315,8 @@ async fn reconcile_inner(
     }
 
     // Step 4: Process completed probe pods
-    let (probe, checks) =
-        process_finished_jobs(&ctx, &resource, &namespace, &uid, &job_owners).await?;
+    let probe =
+        process_finished_jobs(&ctx, &resource, &namespace, &uid, &job_owners, checks).await?;
 
     guard.record_result("success", "Reconciled");
 
@@ -338,7 +344,6 @@ async fn reconcile_inner(
         action,
         job_name: name,
         probe,
-        checks,
     })
 }
 
@@ -518,6 +523,7 @@ async fn update_status_success(
     client: &Client,
     na: &NetworkAssertion,
     outcome: &ReconcileOutcome,
+    checks: Option<Vec<CheckStatus>>,
 ) -> Result<(), ReconcileError> {
     let name = na.name_any();
     let namespace = na.namespace().ok_or(ReconcileError::MissingNamespace)?;
@@ -526,15 +532,17 @@ async fn update_status_success(
     let (condition, summary) = status_for_probe(&outcome.probe);
     let condition = keep_transition_time(condition, na);
 
-    let status_patch = serde_json::json!({
+    let mut status_patch = serde_json::json!({
         "status": {
             "observedGeneration": generation,
             "jobName": outcome.job_name,
             "conditions": [condition],
             "summary": summary.map(summary_merge_patch),
-            "checks": outcome.checks,
         }
     });
+    if let Some(checks) = checks {
+        status_patch["status"]["checks"] = serde_json::to_value(checks)?;
+    }
 
     let na_api: Api<NetworkAssertion> = Api::namespaced(client.clone(), &namespace);
     na_api
@@ -555,6 +563,7 @@ async fn update_status_error(
     client: &Client,
     na: &NetworkAssertion,
     error: &ReconcileError,
+    checks: Option<Vec<CheckStatus>>,
 ) -> Result<(), ReconcileError> {
     let name = na.name_any();
     let Some(namespace) = na.namespace() else {
@@ -581,8 +590,7 @@ async fn update_status_error(
             "summary": null,
         }
     });
-    if error.invalidates_results() {
-        let checks = checks::after_failure(recorded_checks(na), &na.spec.rules, None);
+    if let Some(checks) = checks {
         status_patch["status"]["checks"] = serde_json::to_value(checks)?;
     }
 
@@ -1399,17 +1407,34 @@ fn job_failed_at(job: &Job) -> Option<String> {
         .map(|t| t.0.to_string())
 }
 
+/// When the Job completed or gave up.
+fn job_finished_at(job: &Job) -> Option<DateTime<Utc>> {
+    let conditions = job.status.as_ref()?.conditions.as_ref()?;
+    let finished = conditions
+        .iter()
+        .find(|c| matches!(c.type_.as_str(), "Complete" | "Failed") && c.status == "True")?;
+    let time = finished.last_transition_time.as_ref()?;
+    DateTime::from_timestamp(time.0.as_second(), 0)
+}
+
 /// When the probe of a failed Job crashed.
 ///
-/// `None` if the Job was stopped at its deadline: its pod is gone by then, so
-/// there is no telling whether the probe ever started.
-fn probe_crashed_at(job: &Job) -> Option<DateTime<Utc>> {
-    let condition = failed_condition(job)?;
-    if condition.reason.as_deref() == Some("DeadlineExceeded") {
-        return None;
-    }
-    let time = condition.last_transition_time.as_ref()?;
-    DateTime::from_timestamp(time.0.as_second(), 0)
+/// `None` if no pod shows that the probe ran. A node can reject or evict a pod
+/// before its container starts, and pods stopped at the Job's deadline are gone.
+fn probe_crashed_at(job: &Job, pods: &[Pod]) -> Option<DateTime<Utc>> {
+    let has_run = pods
+        .iter()
+        .filter_map(|pod| pod.status.as_ref()?.container_statuses.as_ref())
+        .flatten()
+        .filter_map(|container| container.state.as_ref()?.terminated.as_ref())
+        // The container runtime reports these if it couldn't start the command.
+        .any(|t| {
+            !matches!(
+                t.reason.as_deref(),
+                Some("StartError" | "ContainerCannotRun")
+            )
+        });
+    job_finished_at(job).filter(|_| has_run)
 }
 
 /// The Jobs of an assertion.
@@ -1432,28 +1457,42 @@ fn recorded_checks(na: &NetworkAssertion) -> &[CheckStatus] {
     na.status.as_ref().map_or(&[], |status| &status.checks)
 }
 
+/// The state of each rule to save after a reconcile failed, if it changes.
+///
+/// `checks` is the state that the reconcile found before it failed.
+fn checks_after_error(
+    na: &NetworkAssertion,
+    error: &ReconcileError,
+    checks: Option<Vec<CheckStatus>>,
+) -> Option<Vec<CheckStatus>> {
+    let recorded = recorded_checks(na);
+    if error.invalidates_results() {
+        return Some(checks::after_failure(recorded, &na.spec.rules, None));
+    }
+    let observed = na.status.as_ref().and_then(|s| s.observed_generation);
+    if checks.is_none() && observed != na.metadata.generation {
+        // The results are from an earlier spec.
+        return Some(checks::without_results(recorded, &na.spec.rules));
+    }
+    checks
+}
+
 /// Record the outcome of the latest finished probe Job in a PolicyReport.
 ///
-/// Also returns the new state of each rule.
+/// Sets `checks` to the new state of each rule before it writes the report, so
+/// that a report that can't be written doesn't hide a failing check.
 async fn process_finished_jobs(
     ctx: &OperatorContext,
     na: &NetworkAssertion,
     namespace: &str,
     uid: &str,
     job_owners: &[String],
-) -> Result<(ProbeState, Vec<CheckStatus>), ReconcileError> {
+    checks: &mut Option<Vec<CheckStatus>>,
+) -> Result<ProbeState, ReconcileError> {
     let client = &ctx.kube_client;
     let observability = &ctx.observability;
     let name = na.name_any();
     let recorded = recorded_checks(na);
-    let waiting = |last_attempt| {
-        let checks = checks::without_results(recorded, &na.spec.rules);
-        (ProbeState::Waiting { last_attempt }, checks)
-    };
-    let failed = |summary, message, ran_at| {
-        let checks = checks::after_failure(recorded, &na.spec.rules, ran_at);
-        (ProbeState::Failed { summary, message }, checks)
-    };
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let jobs = list_probe_jobs(client, &name, namespace, job_owners).await?;
 
@@ -1475,7 +1514,8 @@ async fn process_finished_jobs(
             }
             None => None,
         };
-        return Ok(waiting(last_attempt));
+        *checks = Some(checks::without_results(recorded, &na.spec.rules));
+        return Ok(ProbeState::Waiting { last_attempt });
     };
 
     let pods = pods_api
@@ -1488,11 +1528,13 @@ async fn process_finished_jobs(
         let message = describe_probe_failure(job, &pods);
         tracing::warn!(name, namespace, job = %job.name_any(), message, "probe job failed");
 
+        let ran_at = probe_crashed_at(job, &pods);
+        *checks = Some(checks::after_failure(recorded, &na.spec.rules, ran_at));
         let probe_results = failed_probe_results(&na.spec.rules, &message, job_failed_at(job));
         let summary =
             write_policy_report(ctx, na, namespace, uid, &probe_results, Some(job)).await?;
         observability.record_policy_report_updated();
-        return Ok(failed(summary, message, probe_crashed_at(job)));
+        return Ok(ProbeState::Failed { summary, message });
     }
 
     let output = match latest_pod_in_phase(&pods, "Succeeded") {
@@ -1514,15 +1556,15 @@ async fn process_finished_jobs(
             match (recorded_results(report.as_ref(), job, na), unavailable) {
                 (Recorded::Results(results), _) => results,
                 (Recorded::Summary(summary), _) => {
-                    let state = ProbeState::Completed {
+                    return Ok(ProbeState::Completed {
                         summary,
                         recheck_controls: None,
-                    };
-                    return Ok((state, recorded.to_vec()));
+                    });
                 }
                 (_, Some(Err(err))) => return Err(err),
                 (Recorded::Unknown, _) => {
-                    return Ok(waiting(None));
+                    *checks = Some(checks::without_results(recorded, &na.spec.rules));
+                    return Ok(ProbeState::Waiting { last_attempt: None });
                 }
                 (Recorded::Nothing, _) => {
                     let message = format!(
@@ -1530,10 +1572,11 @@ async fn process_finished_jobs(
                          the probe again.",
                         job.name_any()
                     );
+                    *checks = Some(checks::after_failure(recorded, &na.spec.rules, None));
                     let results = failed_probe_results(&na.spec.rules, &message, None);
                     let summary =
                         write_policy_report(ctx, na, namespace, uid, &results, None).await?;
-                    return Ok(failed(summary, message, None));
+                    return Ok(ProbeState::Failed { summary, message });
                 }
             }
         }
@@ -1541,26 +1584,30 @@ async fn process_finished_jobs(
 
     if let Err(message) = results_of_rules(&mut probe_results, na.spec.rules.len()) {
         tracing::warn!(name, namespace, job = %job.name_any(), message, "unexpected probe output");
+        *checks = Some(checks::after_failure(recorded, &na.spec.rules, None));
         let probe_results = failed_probe_results(&na.spec.rules, &message, None);
         let summary =
             write_policy_report(ctx, na, namespace, uid, &probe_results, Some(job)).await?;
         observability.record_policy_report_updated();
-        return Ok(failed(summary, message, None));
+        return Ok(ProbeState::Failed { summary, message });
     }
     record_name_resolution(&mut probe_results, job);
     let recheck_controls = apply_controls(ctx, na, namespace, uid, &mut probe_results).await?;
+    let finished_at = job_finished_at(job);
+    *checks = Some(checks::after_results(
+        recorded,
+        &na.spec.rules,
+        &probe_results,
+        finished_at,
+    ));
+    record_probe_metrics(&probe_results, na, finished_at, observability);
+
     let summary = write_policy_report(ctx, na, namespace, uid, &probe_results, Some(job)).await?;
-
-    // Record probe duration metrics
-    record_probe_metrics(&probe_results, na, observability);
-
     observability.record_policy_report_updated();
-    let checks = checks::after_results(recorded, &na.spec.rules, &probe_results);
-    let state = ProbeState::Completed {
+    Ok(ProbeState::Completed {
         summary,
         recheck_controls,
-    };
-    Ok((state, checks))
+    })
 }
 
 pub async fn read_probe_output(pods: &Api<Pod>, pod: &Pod) -> Result<String, ReconcileError> {
@@ -1796,22 +1843,22 @@ async fn look_up_control(
 fn record_probe_metrics(
     probe_results: &serde_json::Value,
     na: &NetworkAssertion,
+    finished_at: Option<DateTime<Utc>>,
     observability: &crate::observability::OperatorObservability,
 ) {
+    let Some(finished_at) = finished_at else {
+        return;
+    };
     let assertion_name = na.name_any();
     let assertions = probe_results["assertions"].as_array().into_iter().flatten();
     for (rule, assertion) in na.spec.rules.iter().zip(assertions) {
         let result = &assertion["results"][0];
-        let (Some(start), Some(end)) = (
-            result_timestamp(result, "startTimestamp"),
-            result_timestamp(result, "endTimestamp"),
-        ) else {
+        let Some(duration) = duration_seconds(result) else {
             continue;
         };
         // The latest run is read again on every reconcile.
-        if is_new_run(recorded_checks(na), &rule.name, end) {
+        if is_new_run(recorded_checks(na), &rule.name, finished_at) {
             let probe_type = result["spec"]["type"].as_str().unwrap_or("unknown");
-            let duration = (end - start).num_milliseconds() as f64 / 1000.0;
             observability.record_probe_duration(&assertion_name, probe_type, duration);
         }
     }
@@ -3205,15 +3252,58 @@ mod tests {
     }
 
     #[test]
-    fn only_a_crashed_probe_counts_as_a_run() {
-        let mut job = finished_job("job", "2026-01-01T00:00:00Z", "Failed");
+    fn only_a_probe_that_ran_counts_as_a_run() {
+        let job = finished_job("job", "2026-01-01T00:00:00Z", "Failed");
+        let terminated = |reason: &str| {
+            let status = serde_json::json!({"containerStatuses": [{
+                "name": "netcheck", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"reason": reason, "exitCode": 1}},
+            }]});
+            failed_pod("p", status)
+        };
+        let evicted = failed_pod("p", serde_json::json!({"reason": "Evicted"}));
+
+        let crashed_at = probe_crashed_at(&job, &[evicted.clone(), terminated("Error")]);
+        assert_eq!(crashed_at, Some("2026-01-01T00:10:00Z".parse().unwrap()));
+        assert_eq!(probe_crashed_at(&job, &[evicted]), None);
+        assert_eq!(probe_crashed_at(&job, &[terminated("StartError")]), None);
+        assert_eq!(probe_crashed_at(&job, &[]), None);
+    }
+
+    #[test]
+    fn error_does_not_leave_results_that_no_longer_apply() {
+        let mut na = test_network_assertion("na", vec![simple_http_rule()]);
+        na.metadata.generation = Some(2);
+        let check = |result: &str| -> Vec<CheckStatus> {
+            serde_json::from_value(serde_json::json!([{"name": "http-check", "result": result}]))
+                .unwrap()
+        };
+        na.status = Some(crate::crd::NetworkAssertionStatus {
+            observed_generation: Some(2),
+            checks: check("pass"),
+            ..Default::default()
+        });
+        let temporary = ReconcileError::MissingNamespace;
+        assert_eq!(checks_after_error(&na, &temporary, None), None);
+        // Found before the PolicyReport couldn't be written
         assert_eq!(
-            probe_crashed_at(&job),
-            Some("2026-01-01T00:10:00Z".parse().unwrap())
+            checks_after_error(&na, &temporary, Some(check("fail"))),
+            Some(check("fail"))
         );
-        let status = job.status.as_mut().unwrap();
-        status.conditions.as_mut().unwrap()[0].reason = Some("DeadlineExceeded".to_string());
-        assert_eq!(probe_crashed_at(&job), None);
+        assert_eq!(
+            checks_after_error(&na, &ReconcileError::InvalidSpec("".into()), None),
+            Some(check("error"))
+        );
+
+        na.metadata.generation = Some(3);
+        assert_eq!(
+            checks_after_error(&na, &temporary, None),
+            Some(check("unknown"))
+        );
+        assert_eq!(
+            checks_after_error(&na, &temporary, Some(check("fail"))),
+            Some(check("fail"))
+        );
     }
 
     #[test]

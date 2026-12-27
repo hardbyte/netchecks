@@ -24,7 +24,7 @@ Prometheus, follow the
 | Prometheus name | Value |
 | --- | --- |
 | `netchecks_check_status` | `1` for the current `status` and `0` for the others: `pass`, `fail`, `error` or `unknown` |
-| `netchecks_check_last_run_timestamp_seconds` | When the rule was last checked, or its probe crashed, as Unix time |
+| `netchecks_check_last_run_timestamp_seconds` | When the probe that last checked the rule finished or crashed, as Unix time |
 | `netchecks_check_last_success_timestamp_seconds` | When the rule last passed, as Unix time |
 | `netchecks_check_last_duration_seconds` | How long the check took in its last run |
 
@@ -75,6 +75,7 @@ absent(netchecks_check_status)
 | The rule passes | `pass` | Updated | Updated |
 | The rule fails or is inconclusive | `fail` or `error` | Updated | Unchanged |
 | The probe crashes and its Job uses up its retries | `error` | Updated | Unchanged |
+| The rule passed, but its [control](/docs/custom-validation-rules) no longer backs that up | `error` | Unchanged | Back to the time before |
 | The probe can't start or hangs, and reaches its [deadline](/docs/probe-pods#settings-for-all-probes) | `error` | Unchanged | Unchanged |
 | The assertion can't run, for example because its workload is missing | `error` | Unchanged | Unchanged |
 | The assertion is edited | `unknown` until its next run | Unchanged | Unchanged |
@@ -86,6 +87,10 @@ absent(netchecks_check_status)
 - **Deleted assertion or rule:** its metrics end. The example collector keeps showing them for up to 5 minutes.
 - **One-time assertions** have no metrics, because they aren't expected to run again. Their results are in the `PolicyReport`.
 - **A `NetworkMatrix`** has no check metrics. See [its alerts](/docs/network-matrix#alerts).
+
+The metrics cover up to 5,000 rules in a cluster. The example collector accepts exports of up to 32 MiB.
+With your own collector, raise `max_recv_msg_size_mib` of its gRPC receiver if you have thousands of rules,
+because it refuses exports over 4 MiB by default and all metrics of the operator are then lost.
 
 The same values are in the `status.checks` field of the `NetworkAssertion`:
 
