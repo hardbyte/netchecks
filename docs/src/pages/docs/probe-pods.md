@@ -158,8 +158,8 @@ Creating a `NetworkAssertion` is roughly equivalent to creating a pod in that na
 service account, Secret and ConfigMap of the namespace, and send their contents to a destination of their choice.
 Only give this permission to people who may also create pods there.
 
-Kubernetes mounts the token of the service account in the probe pod, as it does for other pods. Rules and
-[contexts](/docs/external-data) can't read that token.
+The probe pod doesn't mount the token of its service account, since it doesn't use the Kubernetes API. Cloud
+identities that are tied to a service account, such as IAM roles, still work.
 
 ## Settings for all probes
 

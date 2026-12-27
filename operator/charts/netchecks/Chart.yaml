@@ -47,6 +47,10 @@ annotations:
       description: "operator.rbac.deletePods, off by default, lets PodDisruptionBudgets ignore finished probes on clusters such as OpenShift that restrict changes to owner references."
     - kind: fixed
       description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
+    - kind: security
+      description: "The operator pod meets the restricted Pod Security Standard by default: it runs without capabilities and with the RuntimeDefault seccomp profile."
+    - kind: security
+      description: "Probe pods no longer mount the token of their service account."
   artifacthub.io/category: security
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"
