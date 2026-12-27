@@ -15,6 +15,7 @@ use kube::runtime::{watcher, Controller};
 use kube::{Api, Client, ResourceExt};
 use tracing::info;
 
+use netchecks_operator::checks::scheduled_checks;
 use netchecks_operator::context::{OperatorConfig, OperatorContext};
 use netchecks_operator::crd::NetworkAssertion;
 use netchecks_operator::matrix::NetworkMatrix;
@@ -144,7 +145,17 @@ async fn main() -> anyhow::Result<()> {
 
     let matrix_controller = tokio::spawn(run_matrix_controller(ctx.clone()));
 
-    Controller::new(network_assertions, watcher::Config::default())
+    let controller = Controller::new(network_assertions, watcher::Config::default());
+    let assertions = controller.store();
+    observability.observe_checks(move || {
+        assertions
+            .state()
+            .iter()
+            .flat_map(|na| scheduled_checks(na))
+            .collect()
+    });
+
+    controller
         // Re-reconcile when probe Jobs change (e.g. when one completes). This isn't
         // `owns` because the Jobs of a scheduled assertion belong to its CronJob.
         .watches(

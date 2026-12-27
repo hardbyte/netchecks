@@ -33,6 +33,10 @@ def test_crashed_probe_replaces_earlier_pass(netchecks, k8s_namespace, test_file
     status = wait_for_reason(k8s_namespace, "ProbeComplete")
     assert status["summary"] == {"pass": 1}
     assert get_report(k8s_namespace)["summary"] == {"pass": 1}
+    [passed] = status["checks"]
+    assert passed["name"] == "k8s-api"
+    assert passed["result"] == "pass"
+    assert passed["lastRunTime"] == passed["lastSuccessTime"]
 
     # While the Job is being retried the status explains what went wrong
     kubectl(f"apply -n {k8s_namespace} -f {crashing_manifest}")
@@ -44,6 +48,8 @@ def test_crashed_probe_replaces_earlier_pass(netchecks, k8s_namespace, test_file
         time.sleep(1)
     assert "exit code 1" in message
     assert "summary" not in status
+    # The new spec has no result yet, but the times of earlier runs still hold
+    assert status["checks"] == [{**passed, "result": "unknown"}]
 
     # Give up on the next failure instead of waiting minutes for every retry
     kubectl(f"""patch job/crashing-probe -n {k8s_namespace} --type merge -p '{{"spec": {{"backoffLimit": 0}}}}'""")
@@ -51,6 +57,10 @@ def test_crashed_probe_replaces_earlier_pass(netchecks, k8s_namespace, test_file
     status = wait_for_reason(k8s_namespace, "ProbeFailed")
     assert status["conditions"][0]["status"] == "False"
     assert status["summary"] == {"error": 1}
+    [crashed] = status["checks"]
+    assert crashed["result"] == "error"
+    assert crashed["lastRunTime"] > passed["lastRunTime"]
+    assert crashed["lastSuccessTime"] == passed["lastSuccessTime"]
 
     report = get_report(k8s_namespace)
     assert report["summary"] == {"error": 1}

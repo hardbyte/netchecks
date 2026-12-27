@@ -173,7 +173,7 @@
     },
     {
       "id": 7,
-      "title": "Probe duration by type (p50/p95/p99)",
+      "title": "Probe duration by type (1h, p50/p95/p99)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "$datasource" },
       "gridPos": { "h": 10, "w": 24, "x": 0, "y": 24 },
@@ -187,19 +187,19 @@
         {
           "refId": "A",
           "datasource": { "type": "prometheus", "uid": "$datasource" },
-          "expr": "histogram_quantile(0.50, sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket{service_name=\"$service\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket{service_name=\"$service\"}[1h])))",
           "legendFormat": "p50 {{type}}"
         },
         {
           "refId": "B",
           "datasource": { "type": "prometheus", "uid": "$datasource" },
-          "expr": "histogram_quantile(0.95, sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket{service_name=\"$service\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket{service_name=\"$service\"}[1h])))",
           "legendFormat": "p95 {{type}}"
         },
         {
           "refId": "C",
           "datasource": { "type": "prometheus", "uid": "$datasource" },
-          "expr": "histogram_quantile(0.99, sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket{service_name=\"$service\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (type, le) (rate(netchecks_probe_duration_seconds_bucket{service_name=\"$service\"}[1h])))",
           "legendFormat": "p99 {{type}}"
         }
       ]

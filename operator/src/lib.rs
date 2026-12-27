@@ -4,6 +4,7 @@
 //! probe Jobs (or CronJobs), then collects results into PolicyReports. Does the
 //! same for `NetworkMatrix` resources and ClusterPolicyReports.
 
+pub mod checks;
 pub mod context;
 pub mod control;
 pub mod crd;

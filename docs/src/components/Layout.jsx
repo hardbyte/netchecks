@@ -40,6 +40,7 @@ const navigation = [
         title: 'Results',
         links: [
             {title: 'Alerting', href: '/docs/alerting'},
+            {title: 'Check metrics', href: '/docs/check-metrics'},
             {title: 'Compliance reporting', href: '/docs/compliance'},
             {title: 'Compliance annotations', href: '/docs/compliance-annotations'},
         ],
