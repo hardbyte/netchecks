@@ -26,6 +26,9 @@ helm upgrade --install netchecks netchecks/netchecks \
   --set policy-reporter.enabled=true
 ```
 
+This page covers the results of individual checks. For a `NetworkMatrix`, also set up
+[alerts on the matrix itself](/docs/network-matrix#alerts), which notice when its checks have stopped.
+
 ## Configure Alerting Rules in Prometheus
 
 Prometheus allows you to define custom alerting rules based on specific metrics. These rules trigger alerts when certain conditions are met. To create alerting rules for the Policy Reporter metrics, you'll need to create a PrometheusRule object in your Kubernetes cluster.

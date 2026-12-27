@@ -1,5 +1,6 @@
 import json
 import logging
+import shutil
 from enum import Enum
 from pathlib import Path
 
@@ -13,12 +14,14 @@ from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE
 from netcheck.checks.http import NetcheckHttpMethod
 from netcheck.checks.postgres import DEFAULT_POSTGRES_VALIDATION_RULE
 from netcheck.checks.tcp import DEFAULT_TCP_VALIDATION_RULE
-from netcheck.matrix import BaselineError, matrix_baseline
+from netcheck.matrix import MatrixError, matrix_baseline, matrix_grid, new_matrix
 from netcheck.runner import check_individual_assertion, run_from_config
 from netcheck.validation import NetcheckConfigError
 from netcheck.version import NETCHECK_VERSION
 
 app = typer.Typer(no_args_is_help=True)
+matrix_app = typer.Typer(no_args_is_help=True, help="Create a NetworkMatrix and work with its results")
+app.add_typer(matrix_app, name="matrix")
 logger = logging.getLogger("netcheck")
 # logging.basicConfig(level=logging.INFO)
 logging.captureWarnings(True)
@@ -132,7 +135,75 @@ def run(
         raise typer.Exit(code=EXIT_CODE_ASSERTION_FAILED)
 
 
-@app.command(name="matrix-baseline")
+def read_objects(file: typer.FileText) -> dict:
+    try:
+        return json.load(file)
+    except json.JSONDecodeError as e:
+        raise MatrixError(f"The input isn't JSON: {e}") from None
+
+
+def exit_for_matrix_error(error: MatrixError):
+    err_console.print(str(error), markup=False, soft_wrap=True)
+    raise typer.Exit(code=1)
+
+
+def print_manifest(manifest: dict, notes: list[str], comments: list[str]):
+    for note in notes:
+        err_console.print(note, markup=False, soft_wrap=True)
+    for comment in comments:
+        typer.echo(f"# {comment}")
+    typer.echo(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), nl=False)
+
+
+@matrix_app.command(name="new")
+def print_new_matrix(
+    name: str = typer.Argument(help="Name of the NetworkMatrix"),
+    file: typer.FileText = typer.Argument(
+        "-", help="JSON list with workloads and Services. Read from stdin by default"
+    ),
+    namespaces: list[str] = typer.Option(
+        [], "-n", "--namespace", help="Namespace to use from the input. Can be repeated. All of them by default"
+    ),
+):
+    """
+    Create a NetworkMatrix that checks every Service from every workload
+
+    Prints the manifest, for example from:
+    kubectl get deployments,statefulsets,daemonsets,services -A -o json | netcheck matrix new shop -n orders -n web
+    """
+    try:
+        manifest, notes = new_matrix(read_objects(file), name, namespaces)
+    except MatrixError as e:
+        exit_for_matrix_error(e)
+    comments = [
+        "Remove what you don't want to check, and add destinations outside of these namespaces.",
+        "Set spec.schedule to repeat the checks.",
+    ]
+    print_manifest(manifest, notes, comments)
+
+
+@matrix_app.command(name="show")
+def print_matrix_grid(
+    file: typer.FileText = typer.Argument(
+        "-", help="ClusterPolicyReport of a NetworkMatrix as JSON. Read from stdin by default"
+    ),
+):
+    """
+    Show which workloads reached which destinations as a grid
+
+    Reads the report of a NetworkMatrix, for example from:
+    kubectl get clusterpolicyreport/shop -o json | netcheck matrix show
+    """
+    colors = {"pass": "green", "fail": "red", "error": "red", "warn": "yellow"}
+    try:
+        lines = matrix_grid(read_objects(file), width=shutil.get_terminal_size().columns)
+    except MatrixError as e:
+        exit_for_matrix_error(e)
+    for line in lines:
+        typer.echo("".join(typer.style(text, fg=colors.get(result)) for text, result in line).rstrip())
+
+
+@matrix_app.command(name="baseline")
 def print_matrix_baseline(
     file: typer.FileText = typer.Argument(
         "-", help="JSON list with a NetworkMatrix and its ClusterPolicyReport. Read from stdin by default"
@@ -142,19 +213,17 @@ def print_matrix_baseline(
     Add the access that a NetworkMatrix found to its allowFrom lists
 
     Prints the changed manifest, for example from:
-    kubectl get networkmatrix/shop clusterpolicyreport/shop -o json | netcheck matrix-baseline
+    kubectl get networkmatrix/shop clusterpolicyreport/shop -o json | netcheck matrix baseline
     """
     try:
-        manifest, notes = matrix_baseline(json.load(file))
-    except (json.JSONDecodeError, BaselineError) as e:
-        err_console.print(f"Can't create a baseline: {e}", markup=False)
-        raise typer.Exit(code=1) from None
-
-    for note in notes:
-        err_console.print(note, markup=False, soft_wrap=True)
-    typer.echo("# Review each source in allowFrom before you apply this. It includes all access")
-    typer.echo("# that was possible, also if it shouldn't be.")
-    typer.echo(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), nl=False)
+        manifest, notes = matrix_baseline(read_objects(file))
+    except MatrixError as e:
+        exit_for_matrix_error(e)
+    comments = [
+        "Review each source in allowFrom before you apply this. It includes all access",
+        "that was possible, also if it shouldn't be.",
+    ]
+    print_manifest(manifest, notes, comments)
 
 
 @app.command()

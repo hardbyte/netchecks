@@ -296,6 +296,19 @@ def test_rounds_follow_changes_to_the_matrix(netchecks, k8s_namespace):
     assert matrix["status"]["lastRound"] == last_round
     assert "currentRound" not in matrix["status"]
 
+    assert matrix["status"]["nextRoundTime"].endswith("-01-02T00:00:00Z")
+
+    # A request starts one round
+    kubectl("annotate networkmatrix/changing netchecks.io/run-requested-at=now")
+
+    def requested_round():
+        status = get_cluster_wide("networkmatrix/changing")["status"]
+        return "currentRound" not in status and status["lastRound"] != last_round and status
+
+    status = wait_until(requested_round, "the requested round to finish")
+    assert status["lastRunRequest"] == "now"
+    assert status["nextRoundTime"] == matrix["status"]["nextRoundTime"]
+
     kubectl("delete networkmatrix/changing --timeout=30s")
     kubectl("delete --timeout=30s -f -", workload)
 

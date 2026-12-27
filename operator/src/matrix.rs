@@ -167,6 +167,17 @@ pub struct NetworkMatrixStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<Round>,
 
+    /// When the next round is due, or when the one that is running started.
+    ///
+    /// This stays in the past if rounds don't start or don't finish, so that an alert
+    /// doesn't need to know the schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_round_time: Option<DateTime<Utc>>,
+
+    /// Value of the annotation that asked for a round, when the latest one started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_request: Option<String>,
+
     /// Number of checks in the last round by result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Summary>,
