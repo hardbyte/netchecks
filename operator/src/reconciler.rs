@@ -1105,6 +1105,9 @@ pub fn probe_pod_template(
         }),
         spec: Some(PodSpec {
             restart_policy: Some("Never".to_string()),
+            // The probe doesn't use the Kubernetes API. Cloud identities have a token
+            // of their own.
+            automount_service_account_token: Some(false),
             containers: vec![container],
             volumes: Some(volumes),
             readiness_gates: Some(vec![PodReadinessGate {
@@ -2557,6 +2560,8 @@ mod tests {
             .as_ref()
             .unwrap();
         assert!(volumes.iter().any(|v| v.name == "netcheck-rules"));
+        let pod_spec = job_spec.template.spec.as_ref().unwrap();
+        assert_eq!(pod_spec.automount_service_account_token, Some(false));
 
         let container = &job_spec.template.spec.as_ref().unwrap().containers[0];
         assert_eq!(container.name, "netcheck");

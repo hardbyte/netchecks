@@ -61,10 +61,8 @@ spec:
       url: https://kubernetes/apis/wgpolicyk8s.io/v1alpha2/policyreports?limit=5
       verify-tls-cert: false
 
-      # How should this work? For k8s apis we know the sa token is mounted
-      # into a file at:
-      # /var/run/secrets/kubernetes.io/serviceaccount/token
-      # But often the token will be in a k8s secret we will have to mount.
+      # Probe pods don't mount the token of their service account, so the token
+      # has to come from a Secret.
       headers:
         - name: Authorization
           type: bearer  # or basic
@@ -75,8 +73,6 @@ spec:
             #secretKeyRef:
             #  name: list-policy-reports-sa-token-xxxxx
             #  key: token
-
-            #fileRef: /var/run/secrets/kubernetes.io/serviceaccount/token
 
       expected: pass
       validate:

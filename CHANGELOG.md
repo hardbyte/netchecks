@@ -32,6 +32,8 @@
 - **`expected` must be `pass` or `fail`, and `type` must be a supported check.** A value such as `Fail` was silently treated as `pass`. An invalid rule now stops the run before any check is made, including rules in other assertions of the same configuration. That includes a pattern with a syntax error, a missing `host`, `url`, `dsn` or `query`, and an invalid `port`, which used to end the run halfway without any results.
 - **`expected: pass` on an `http` or `tcp` rule is now `error` if the check was inconclusive**, even though the pattern is true. `data.connected == false` used to pass for a hostname that doesn't resolve. If the pattern should decide, make its result depend on `data.outcome`, for example `data.outcome == 'blocked'`. This also affects patterns that match a DNS error or a read timeout in `data.error`, `data.exception` or `data['exception-type']`: add `&& data.outcome == 'inconclusive'` to those.
 - **The NetworkAssertion CRD now validates `spec.rules`.** At least one rule is required, each with a `name` and a supported `type`, and `expected` must be `pass`, `fail` or a template. Existing objects that break these rules stay in the cluster and still get status updates, but have to be corrected before they can be changed. Find them before upgrading, since GitOps tools will fail to sync them.
+- **Probe pods no longer mount the token of their service account**, which they never used. Cloud identities tied to the service account still work.
+- **The operator pod drops all capabilities and uses the `RuntimeDefault` seccomp profile.** To change that, set `operator.securityContext` and `operator.podSecurityContext`.
 
 ### CLI
 
