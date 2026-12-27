@@ -1,6 +1,6 @@
 ---
 title: Installation
-description: Install Netchecks in a Kubernetes Cluster 
+description: Install Netchecks in a Kubernetes cluster.
 ---
 
 Netchecks operator is installed via Helm or directly via Kubernetes manifests.
@@ -25,11 +25,30 @@ helm upgrade --install netchecks netchecks/netchecks -n netchecks --create-names
 ```
 
 
-### Static Manifests
+### Clusters that already use PolicyReport
 
-Alternatively, install the NetworkAssertion CRDs and the Netchecks operator with:
+`PolicyReport` is a shared resource type, and other tools such as Kyverno install its CRDs too. Helm doesn't replace a
+CRD that already exists. The operator in the current release needs the `v1beta1` version, so check that it is there:
 
 ```shell
+kubectl get crd policyreports.wgpolicyk8s.io -o jsonpath='{.spec.versions[*].name}'
+```
+
+{% unreleased %}
+The operator also works with CRDs that only have `v1alpha2`.
+{% /unreleased %}
+
+
+### Static Manifests
+
+{% callout type="warning" title="Development build" %}
+This manifest runs the images built from the `main` branch, not a release. Use Helm for anything you depend on.
+{% /callout %}
+
+Install the CRDs and the operator without Helm:
+
+```shell
+kubectl create namespace netchecks
 kubectl apply -f https://github.com/hardbyte/netchecks/raw/main/operator/manifests/deploy.yaml
 ```
 

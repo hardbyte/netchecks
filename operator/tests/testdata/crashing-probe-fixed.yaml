@@ -3,7 +3,7 @@ kind: NetworkAssertion
 metadata:
   name: crashing-probe
   annotations:
-    description: The same assertion as crashing-probe.yaml with a valid rule type
+    description: The same assertion as crashing-probe.yaml with a valid rule
 spec:
   rules:
     - name: k8s-api

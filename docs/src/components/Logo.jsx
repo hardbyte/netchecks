@@ -13,7 +13,7 @@ function LogomarkPaths() {
 
 export function Logomark(props) {
   return (
-    <svg aria-hidden="true" viewBox="0 0 36 36" fill="none" {...props}>
+    <svg aria-hidden="true" viewBox="0 0 25 24" fill="none" {...props}>
       <LogomarkPaths />
     </svg>
   )

@@ -63,8 +63,8 @@ spec:
               value: {{ .Values.probeConfig.image.tag | default .Chart.AppVersion | quote }}
             - name: PROBE_IMAGE_PULL_POLICY
               value: {{ .Values.probeConfig.image.pullPolicy | quote }}
-            - name: PROBE_START_DEADLINE_SECONDS
-              value: {{ .Values.probeConfig.startDeadlineSeconds | int | quote }}
+            - name: PROBE_POD_CONFIG
+              value: {{ pick .Values.probeConfig "podSecurityContext" "securityContext" "imagePullSecrets" "podAnnotations" "nodeSelector" "tolerations" "affinity" "activeDeadlineSeconds" "startDelaySeconds" "recheckDelaySeconds" | toJson | quote }}
             {{- with .Values.probeConfig.resources }}
             - name: PROBE_RESOURCES
               value: {{ toJson . | quote }}

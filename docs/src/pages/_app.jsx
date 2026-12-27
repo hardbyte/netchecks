@@ -53,7 +53,7 @@ export default function App({ Component, pageProps }) {
 
   let pageTitle =
     pageProps.markdoc?.frontmatter.pageTitle ||
-    `${pageProps.markdoc?.frontmatter.title} - Docs`
+    `${title ?? 'Page not found'} - Netchecks docs`
 
   let description = pageProps.markdoc?.frontmatter.description
 
@@ -73,7 +73,15 @@ export default function App({ Component, pageProps }) {
     <>
       <Head>
         <title>{pageTitle}</title>
-        {description && <meta name="description" content={description} /> }
+        {description && <meta key="description" name="description" content={description} />}
+        <meta key="og:title" property="og:title" content={pageTitle} />
+        {description && (
+          <meta key="og:description" property="og:description" content={description} />
+        )}
+        <meta property="og:type" content="website" />
+        <meta property="og:site_name" content="Netchecks" />
+        <meta property="og:image" content="https://netchecks.io/images/social-card.png" />
+        <meta name="twitter:card" content="summary_large_image" />
         <link rel="apple-touch-icon" sizes="60x60" href="/apple-touch-icon-60x60.png"/>
         <link rel="apple-touch-icon" sizes="76x76" href="/apple-touch-icon-76x76.png"/>
         <link rel="apple-touch-icon" sizes="120x120" href="/apple-touch-icon-120x120.png"/>
@@ -82,7 +90,7 @@ export default function App({ Component, pageProps }) {
         <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png"/>
         <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png"/>
         <link rel="manifest" href="/site.webmanifest"/>
-        <link rel="mask-icon" href="/safari-pinned-tab.svg" color="#5bbad5"/>
+        <link rel="mask-icon" href="/safari-pinned-tab.svg" color="#2563eb"/>
         <meta name="msapplication-TileColor" content="#da532c"/>
         <meta name="theme-color" content="#ffffff"/>
 

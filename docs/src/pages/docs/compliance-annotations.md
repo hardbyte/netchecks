@@ -22,8 +22,11 @@ of audit-ready compliance reports via [netchecks-compliance](/docs/compliance).
 | Framework | Control IDs | License |
 |---|---|---|
 | CIS Kubernetes Benchmark | `cis-k8s/5.3.1`, `cis-k8s/5.3.2` | Free |
-| PCI-DSS v4.0 | `pci-dss-v4/1.2.1`, `pci-dss-v4/1.3.2`, `pci-dss-v4/11.3.4`, `pci-dss-v4/11.3.4.1` | Pro |
-| SOC 2 Type II | `soc2/CC6.6`, `soc2/CC6.7`, `soc2/CC7.1` | Pro |
+| PCI DSS v4.0.1 | `pci-dss-v4/1.2.1`, `pci-dss-v4/1.3.2`, `pci-dss-v4/11.4.5`, `pci-dss-v4/11.4.6` | Pro |
+| SOC 2 | `soc2/CC6.1`, `soc2/CC6.3`, `soc2/CC6.6`, `soc2/CC6.7`, `soc2/CC6.8`, `soc2/CC7.1`, `soc2/CC7.2`, `soc2/CC8.1` | Pro |
+
+Earlier versions of this page used `11.3.4` and `11.3.4.1`, the PCI DSS v3.2.1 numbers for segmentation tests. They are
+`11.4.5` and `11.4.6` (service providers) in v4. The old numbers still work, with a warning.
 
 ## Example
 
@@ -34,10 +37,10 @@ metadata:
   name: cde-isolation-egress
   namespace: payments
   annotations:
-    netchecks.io/controls: "pci-dss-v4/1.3.2, pci-dss-v4/11.3.4"
+    netchecks.io/controls: "pci-dss-v4/1.3.2, pci-dss-v4/11.4.5"
     netchecks.io/description: >
       Verify CDE namespace cannot reach external networks except
-      whitelisted payment processor endpoints.
+      approved payment processor endpoints.
     netchecks.io/severity: critical
 spec:
   schedule: "*/30 * * * *"
@@ -50,8 +53,9 @@ spec:
       validate:
         message: CDE pods must not reach arbitrary external hosts
     - name: allow-payment-processor
-      type: http
-      url: https://api.stripe.com/v1/health
+      type: tcp
+      host: api.stripe.com
+      port: 443
       expected: pass
       validate:
         message: CDE pods must be able to reach payment processor
@@ -64,26 +68,27 @@ spec:
 2. The netchecks operator runs the tests as usual, producing `PolicyReport` resources.
 3. The **netchecks-compliance** tool reads both the `NetworkAssertion` annotations and `PolicyReport`
    results, then maps them to framework controls.
-4. A compliance report is generated in PDF, HTML, or JSON format showing per-control pass/fail
-   status backed by active test evidence.
+4. It writes a PDF, HTML or JSON report with a status and the evidence for each control.
 
 ## Control Mapping Logic
 
-- A control is **PASS** if all associated NetworkAssertion test results pass.
-- A control is **FAIL** if any associated test result fails.
-- A control is **NOT_ASSESSED** if no NetworkAssertions are mapped to it.
+| Status | Meaning |
+|---|---|
+| **PASS** | Every NetworkAssertion mapped to the control has a current, complete and passing PolicyReport, and the evidence is of the kind that the control needs |
+| **FAIL** | A test contradicts the control |
+| **NOT_ASSESSED** | Anything else, such as no mapped NetworkAssertion, a missing or outdated report, or a check that ended in `error` |
 
-Multiple NetworkAssertions can map to the same control — all results are aggregated.
+Most of the controls claim that traffic is restricted, so they need at least one `http` or `tcp` rule with
+`expected: fail`. CIS 5.3.2 needs one in every namespace, as well as a NetworkPolicy. SOC 2 CC7.1 and CC7.2 need a
+check with a `schedule`.
+
+A status covers the network tests only. Most controls also ask for things that a network test can't show, such as
+documentation, reviews or a penetration test, so a **PASS** is evidence for an assessor and not proof of compliance.
 
 ## Generating Reports
 
-Install the [netchecks-compliance](/docs/compliance) CLI:
-
-```bash
-pip install netchecks-compliance
-```
-
-Generate a report:
+The `netchecks-compliance` CLI isn't published on PyPI yet.
+[Contact us](https://calendly.com/brian-thorne-netchecks/30min) for access, including for the free CIS report.
 
 ```bash
 # Free CIS report (no license required)

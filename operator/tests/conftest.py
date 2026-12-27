@@ -73,7 +73,6 @@ def netchecks(k8s_namespace):
                 -n {k8s_namespace} \
                 --set operator.image.tag={IMAGE_TAG} \
                 --set probeConfig.image.tag={IMAGE_TAG} \
-                --set probeConfig.startDeadlineSeconds=60 \
                 --set crds.keep=false
             """,
             shell=True,
@@ -107,7 +106,7 @@ def netchecks(k8s_namespace):
         print("Uninstalling netchecks-operator")
         try:
             subprocess.run(
-                "kubectl delete -A NetworkAssertions --all --timeout=30s",
+                "kubectl delete -A NetworkAssertions,NetworkMatrices --all --timeout=30s",
                 shell=True,
                 check=True,
             )

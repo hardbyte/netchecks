@@ -37,6 +37,16 @@ pub struct NetworkAssertionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<serde_json::Value>,
 
+    /// Workload whose network identity the probe pod takes on: an object with
+    /// `kind` and `name`. Parsed when reconciling, so that a mistake in one
+    /// assertion doesn't stop the operator from listing the others.
+    #[serde(
+        default,
+        rename = "workloadRef",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workload_ref: Option<serde_json::Value>,
+
     /// Disable output redaction in probe results.
     #[serde(default, rename = "disableRedaction")]
     pub disable_redaction: bool,
@@ -119,7 +129,7 @@ pub struct CheckStatus {
     /// Result of the latest run.
     pub result: CheckResult,
 
-    /// When the probe last ran. Unchanged by a probe that never started.
+    /// When the rule was last checked, or its probe crashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_time: Option<DateTime<Utc>>,
 
@@ -151,9 +161,9 @@ impl CheckStatus {
 #[serde(rename_all = "lowercase")]
 pub enum CheckResult {
     Pass,
-    /// The rule has never completed.
+    /// The current spec has not completed a run yet.
     Unknown,
-    /// The check was inconclusive, or its probe crashed or never started.
+    /// The check was inconclusive, or could not run.
     Error,
     Fail,
 }
@@ -208,6 +218,19 @@ pub fn common_labels(instance_name: &str) -> BTreeMap<String, String> {
             instance_name.to_string(),
         ),
     ])
+}
+
+/// Whether a string can be the name of an object or namespace.
+///
+/// Names from a spec end up in request paths, so anything else is refused.
+pub fn is_object_name(name: &str) -> bool {
+    let is_alphanumeric = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.len() <= 253
+        && name.starts_with(is_alphanumeric)
+        && name.ends_with(is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| is_alphanumeric(c) || c == '-' || c == '.')
 }
 
 /// Label selector string for resources belonging to a given assertion.
@@ -321,6 +344,16 @@ mod tests {
         });
         let spec: NetworkAssertionSpec = serde_json::from_value(json).unwrap();
         assert!(spec.disable_redaction);
+    }
+
+    #[test]
+    fn object_names_cannot_change_a_request_path() {
+        for name in ["a", "my-app.v1"] {
+            assert!(is_object_name(name), "{name}");
+        }
+        for name in ["", ".", "..", "a/b", "a?b", "A", "-a", "a%2fb"] {
+            assert!(!is_object_name(name), "{name}");
+        }
     }
 
     #[test]

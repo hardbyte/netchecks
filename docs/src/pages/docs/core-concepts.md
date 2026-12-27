@@ -1,30 +1,47 @@
 ---
-title: Core Concepts
-description: Core concepts for Netchecks
+title: Core concepts
+description: How assertions, rules, probes and reports fit together in Netchecks.
 ---
 
-## Continuous Assurance
+Netchecks compares what the network does with what you said it should do. You write the expectation, a
+probe tries it, and a report records whether they match.
 
-Continuous Assurance is a proactive approach to ensure network policies, connectivity, and security within a Kubernetes cluster are continuously monitored and verified. By leveraging the Netchecks operator and its NetworkAssertions, users can schedule automated network tests at regular intervals. This ongoing validation process helps maintain a high level of network reliability, security, and compliance, providing peace of mind and reducing the risk of unexpected network issues.
+---
 
-## Alerting
+## NetworkAssertion
 
-Alerting is a crucial aspect of maintaining a reliable and secure Kubernetes environment. With Netchecks and the Kyverno Policy Reporter, you can set up alerting based on the results of your NetworkAssertions and the generated PolicyReports. This enables you to get notified about potential network issues, policy violations, or other anomalies, ensuring timely response and remediation.
+A `NetworkAssertion` is a Kubernetes resource that holds a list of rules and an optional schedule. With a
+`schedule`, Netchecks creates a `CronJob` for it. Without one, the rules run once in a `Job`.
 
+## Rules
 
-## Network Assertions 
+Each rule describes one check. Its `type` decides what the probe does: open a [TCP](/docs/tcp) connection,
+send an [HTTP](/docs/http) request, look up a [DNS](/docs/dns) name, query [PostgreSQL](/docs/postgres), or
+read [a ConfigMap or Secret](/docs/k8s_data).
 
+`expected` says how the check should turn out:
 
-Network Assertions are the core building blocks for defining and managing network tests within the Netchecks framework. 
+- `expected: pass` is the default. The rule passes when the check succeeds.
+- `expected: fail` reverses it. The rule passes when the check doesn't succeed, which is how you assert that
+  something is blocked.
 
-They allow users to create custom rules that specify the expected behavior of various network-related components, such as DNS resolution or HTTP requests. 
+Every type has a default test for success, such as a DNS response of `NOERROR` with at least one `A` record.
+Replace it with your own [validation rule](/docs/custom-validation-rules) when you need to.
 
-Network Assertions are written in YAML format and can be applied like any other Kubernetes resource.
+## Probe pods
 
-They support various check types and can include custom validation rules using the CEL (Common Expression Language) to tailor the assertion criteria to specific use cases.
+Rules run in a pod of their own, in the namespace of the assertion. The result describes what that pod can
+do. To learn about a workload, [give the probe the labels your policies select on and the same service account](/docs/probe-pods).
 
-### Custom Validation
+## PolicyReport
 
-Netchecks provides built-in default validation for each check type, such as ensuring a DNS response code is NOERROR and contains at least one A record. However, users may need to implement custom validation rules for more specific requirements. Netchecks allows users to write custom validation rules using the CEL (Common Expression Language), offering a flexible and powerful way to extend the default validation logic. Custom validation rules can be added to Network Assertions or used in command-line checks to ensure the network behaves as expected under various conditions.
+The operator reads the probe's output and writes a `PolicyReport` with the same name and namespace as the
+assertion. It has one result for each rule and a count of passes and failures. `PolicyReport` is a shared
+format, so tools such as Kyverno's Policy Reporter can turn results into
+[metrics and alerts](/docs/alerting).
 
+## Pair blocked with allowed
 
+A connection can fail because a policy blocked it or because nothing was listening. One rule can't tell you
+which. Where it matters, add a second assertion that reaches the same destination from a pod that should have
+access. If the first is blocked and the second connects, the service is up and the block is real.

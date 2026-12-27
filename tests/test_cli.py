@@ -528,3 +528,45 @@ def test_run_config_supports_validate_pattern(monkeypatch):
     assert result["name"] == "answer-is-42"
     assert result["status"] == "pass"
     assert result["spec"]["pattern"] == "data.rows[0].answer == 42"
+
+
+@pytest.mark.parametrize("from_env", [True, False])
+def test_start_delay_comes_before_the_first_check(monkeypatch, tmp_path, from_env):
+    events = []
+    monkeypatch.setattr(netcheck_runner.time, "sleep", lambda seconds: events.append(seconds))
+    check = netcheck_runner.check_individual_assertion
+    monkeypatch.setattr(
+        netcheck_runner,
+        "check_individual_assertion",
+        lambda *args, **kwargs: events.append("check") or check(*args, **kwargs),
+    )
+    config = tmp_path / "config.json"
+    rule = {"name": "a", "type": "internal", "validation": "true"}
+    config.write_text(json.dumps({"assertions": [{"name": "a", "rules": [rule, rule]}]}))
+
+    def run(delay):
+        events.clear()
+        args = [] if from_env else [f"--start-delay={delay}"]
+        env = {"NETCHECK_START_DELAY": delay} if from_env else {}
+        return runner.invoke(app, ["run", "--config", str(config), *args], env=env)
+
+    assert run("7").exit_code == 0
+    assert events == [7, "check", "check"]
+    assert run("0").exit_code == 0
+    assert events == ["check", "check"]
+    assert run("-1").exit_code == 2
+    assert run("soon").exit_code == 2
+    assert events == []
+
+    # An invalid configuration is reported right away
+    config.write_text(json.dumps({"assertions": [{"name": "a", "rules": [{**rule, "type": "unknown"}]}]}))
+    assert run("7").exit_code == 1
+    assert events == []
+
+
+def test_run_does_not_wait_by_default(monkeypatch, tmp_path):
+    monkeypatch.delenv("NETCHECK_START_DELAY", raising=False)
+    monkeypatch.setattr(netcheck_runner.time, "sleep", lambda seconds: pytest.fail("should not wait"))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"assertions": []}))
+    assert runner.invoke(app, ["run", "--config", str(config)]).exit_code == 0

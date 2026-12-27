@@ -4,10 +4,10 @@ metadata:
   name: cde-isolation-egress
   namespace: payments
   annotations:
-    netchecks.io/controls: "pci-dss-v4/1.3.2, pci-dss-v4/11.3.4"
+    netchecks.io/controls: "pci-dss-v4/1.3.2, pci-dss-v4/11.4.5"
     netchecks.io/description: >
       Verify CDE namespace cannot reach external networks except
-      whitelisted payment processor endpoints. PCI-DSS v4.0 requires
+      approved payment processor endpoints. PCI DSS v4.0.1 requires
       that outbound CDE traffic is restricted and segmentation is
       actively tested.
     netchecks.io/severity: critical
@@ -24,8 +24,9 @@ spec:
       validate:
         message: CDE pods must not reach arbitrary external hosts
     - name: allow-payment-processor
-      type: http
-      url: https://api.stripe.com/v1/health
+      type: tcp
+      host: api.stripe.com
+      port: 443
       expected: pass
       validate:
         message: CDE pods must be able to reach payment processor
@@ -34,9 +35,10 @@ apiVersion: netchecks.io/v1
 kind: NetworkAssertion
 metadata:
   name: cde-isolation-ingress
-  namespace: payments
+  # The probe runs in this namespace, so use one that must not reach the CDE
+  namespace: public
   annotations:
-    netchecks.io/controls: "pci-dss-v4/1.2.1, pci-dss-v4/11.3.4"
+    netchecks.io/controls: "pci-dss-v4/1.2.1, pci-dss-v4/11.4.5"
     netchecks.io/description: >
       Verify only authorized services can reach the CDE namespace.
       Unauthorized ingress to the CDE must be blocked.

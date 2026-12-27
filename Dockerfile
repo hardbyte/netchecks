@@ -25,14 +25,19 @@ LABEL org.opencontainers.image.source=https://github.com/hardbyte/netchecks
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     VIRTUAL_ENV=/app/.venv \
-    PATH="/app/.venv/bin:$PATH" \
-    USERNAME=netchecks \
-    USER_UID=1000 \
-    USER_GID=1000
+    PATH="/app/.venv/bin:$PATH"
 
+RUN groupadd --gid 1000 netchecks \
+    && useradd --uid 1000 --gid 1000 --no-create-home --home-dir / --shell /usr/sbin/nologin netchecks
 
 # Copy the virtual environment and application from the build stage
-COPY --from=build --chown=${USERNAME}:${USER_GID} /app /app
+COPY --from=build /app /app
+
+# Numeric so that Kubernetes can verify `runAsNonRoot`
+USER 1000:1000
+
+# Fail the build if the application isn't readable by an unprivileged user
+RUN netcheck --version
 
 ENTRYPOINT ["netcheck"]
 CMD ["http", "-v"]

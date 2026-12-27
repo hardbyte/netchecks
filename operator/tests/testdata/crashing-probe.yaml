@@ -3,10 +3,10 @@ kind: NetworkAssertion
 metadata:
   name: crashing-probe
   annotations:
-    description: The unknown rule type makes the probe exit without reporting results
+    description: HTTP rules reject `body`, which makes the probe exit without reporting results
 spec:
   rules:
     - name: k8s-api
-      type: not-a-check-type
-      host: kubernetes.default.svc
-      port: 443
+      type: http
+      url: https://kubernetes.default.svc
+      body: unsupported

@@ -23,8 +23,30 @@ maintainers:
 annotations:
   # https://artifacthub.io/docs/topics/annotations/helm/
   artifacthub.io/changes: |
+    - kind: security
+      description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
+    - kind: changed
+      description: "The NetworkAssertion CRD validates spec.rules: at least one rule is required, each with a name and a supported type, and expected must be pass, fail or a template."
     - kind: added
-      description: "probeConfig.startDeadlineSeconds sets how long a probe pod may take to start before its rules are reported as error."
+      description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get and list on those kinds."
+    - kind: added
+      description: "NetworkMatrix (netchecks.io/v1alpha1) checks which workloads can reach which destinations, and which must not, and writes the results to a ClusterPolicyReport. Adds its CRD, and permissions for both kinds."
+    - kind: added
+      description: "control on expected: fail rules requires evidence from another NetworkAssertion that the blocked destination is up."
+    - kind: changed
+      description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
+    - kind: added
+      description: "probeConfig.startDelaySeconds (5) gives network policies time to apply before the first check, and probeConfig.activeDeadlineSeconds (900) limits how long a run can take."
+    - kind: added
+      description: "probeConfig.recheckDelaySeconds (10) sets how long a probe waits before it checks blocked destinations again. 0 turns this off."
+    - kind: changed
+      description: "probeConfig.resources has small default requests, so that probes don't stop a HorizontalPodAutoscaler that selects them."
+    - kind: changed
+      description: "The ClusterRole gains patch on pods, to remove a workload's labels from finished probe pods, and loses permissions that the operator doesn't use."
+    - kind: added
+      description: "operator.rbac.deletePods, off by default, lets PodDisruptionBudgets ignore finished probes on clusters such as OpenShift that restrict changes to owner references."
+    - kind: fixed
+      description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
   artifacthub.io/category: security
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"
@@ -39,6 +61,11 @@ annotations:
       name: networkassertions.netchecks.io
       displayName: Network Assertion
       description: NetworkAssertion is the Schema for the networkassertions API
+    - kind: NetworkMatrix
+      version: v1alpha1
+      name: networkmatrices.netchecks.io
+      displayName: Network Matrix
+      description: Checks which workloads can reach which destinations
   artifacthub.io/crdsExamples: |
     - apiVersion: netchecks.io/v1
       kind: NetworkAssertion

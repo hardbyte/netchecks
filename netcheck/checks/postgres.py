@@ -1,11 +1,14 @@
 import datetime
 import decimal
 import logging
+import re
 import uuid
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+
+from netcheck.checks.outcome import Outcome, classify_connect_error
 
 logger = logging.getLogger("netcheck.postgres")
 
@@ -24,6 +27,44 @@ GRANTABLE_PRIVILEGES = {
     "sequence": {"USAGE", "SELECT", "UPDATE"},
     "function": {"EXECUTE"},
 }
+
+# psycopg doesn't expose the socket error of a failed connection, only the message from libpq, with
+# one such line per address that was tried. The reason has to end the line, because an answer from
+# the server can quote anything: `FATAL:  database "connection refused" does not exist`.
+_BLOCKED_ATTEMPT = re.compile(
+    r"connection to server at .+, port \d+ failed: "
+    r"(connection refused|connection timed out|no route to host|network is unreachable"
+    r"|operation not permitted|permission denied|timeout expired)"
+    r"( \(0x[0-9a-f]+/\d+\))?$",  # Windows adds the error code
+    re.IGNORECASE,
+)
+_PSYCOPG_TIMEOUT = "connection timeout expired"
+
+_INSUFFICIENT_PRIVILEGE = "42501"
+
+
+def _classify_postgres_failure(error: Exception) -> Outcome:
+    """Classify why a query did not succeed.
+
+    Only a missing privilege counts as `reached`, since that is the denial an `expected: fail` rule
+    asserts. Any other answer from the server, such as a rejected login or a mistyped table name,
+    says nothing about what the role may do, so it is inconclusive.
+    """
+    sqlstate = getattr(error, "sqlstate", None)
+    if sqlstate is not None:
+        return Outcome.reached if sqlstate == _INSUFFICIENT_PRIVILEGE else Outcome.inconclusive
+    if isinstance(error, OSError):
+        return classify_connect_error(error)
+    if not isinstance(error, psycopg.OperationalError):
+        return Outcome.inconclusive
+
+    # A host can have several addresses. If any of them answered, the destination isn't blocked,
+    # even if the others are unreachable, as an IPv6 address often is.
+    attempts = [
+        line for line in str(error).splitlines() if "connection to server " in line or line.endswith(_PSYCOPG_TIMEOUT)
+    ]
+    blocked = [line.endswith(_PSYCOPG_TIMEOUT) or _BLOCKED_ATTEMPT.search(line) for line in attempts]
+    return Outcome.blocked if blocked and all(blocked) else Outcome.inconclusive
 
 
 def postgres_query_check(
@@ -62,11 +103,13 @@ def postgres_query_check(
         )
         result_data.update(result)
         result_data["success"] = True
+        result_data["outcome"] = Outcome.reached.value
     except Exception as error:
         logger.debug("Postgres check failed", exc_info=error)
         result_data["success"] = False
         result_data["exception-type"] = error.__class__.__name__
         result_data["exception"] = str(error)
+        result_data["outcome"] = _classify_postgres_failure(error).value
         sqlstate = getattr(error, "sqlstate", None)
         if sqlstate is not None:
             result_data["sqlstate"] = sqlstate
@@ -103,11 +146,14 @@ def postgres_grants_check(
                 result_data["violations"].extend(_evaluate_grant_rule(cursor, rule))
             connection.rollback()
         result_data["success"] = True
+        result_data["outcome"] = Outcome.reached.value
     except Exception as error:
         logger.debug("Postgres grants check failed", exc_info=error)
         result_data["success"] = False
         result_data["exception-type"] = error.__class__.__name__
         result_data["exception"] = str(error)
+        # The privileges were never looked at, so the check says nothing about them.
+        result_data["outcome"] = Outcome.inconclusive.value
         sqlstate = getattr(error, "sqlstate", None)
         if sqlstate is not None:
             result_data["sqlstate"] = sqlstate

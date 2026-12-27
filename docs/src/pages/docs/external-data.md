@@ -281,5 +281,9 @@ spec:
   template:
     spec:
       serviceAccountName: netcheck-test-probe-account
-  rules: []
+  rules:
+    - name: kubernetes-api
+      type: tcp
+      host: kubernetes.default.svc
+      port: 443
 ```

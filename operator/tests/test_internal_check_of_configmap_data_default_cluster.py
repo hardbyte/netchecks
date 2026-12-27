@@ -2,6 +2,8 @@ import json
 import subprocess
 import time
 
+from .helpers import wait_until
+
 
 def test_internal_check(netchecks, k8s_namespace, test_file_path):
     na_manifest = test_file_path("internal-config-map-check.yaml")
@@ -56,7 +58,7 @@ def test_internal_check(netchecks, k8s_namespace, test_file_path):
     _trigger_re_evaluation_of_assertion(assertion_name, k8s_namespace, suffix)
 
     # Assert that a Job gets created in the same namespace
-    _assert_job_created(assertion_name + suffix, k8s_namespace)
+    _assert_job_created(f"{assertion_name}-{suffix}", k8s_namespace)
     print("waiting for job completion")
     subprocess.run(
         f"kubectl wait Job/{assertion_name}-{suffix} -n {k8s_namespace} --for condition=complete --timeout=60s",
@@ -64,11 +66,12 @@ def test_internal_check(netchecks, k8s_namespace, test_file_path):
         check=True,
     )
 
-    # Assert that the Policy Report includes the failing result
-
-    summary = _get_policy_report_summary(assertion_name, k8s_namespace)
-    assert summary["fail"] == 1
-    assert "pass" not in summary
+    # The operator updates the PolicyReport some time after the Job has completed
+    wait_until(
+        lambda: _get_policy_report_summary(assertion_name, k8s_namespace) == {"fail": 1},
+        "the failing result in the PolicyReport",
+        timeout=30,
+    )
 
     policy_report_results = _get_policy_report_results(assertion_name, k8s_namespace)
 

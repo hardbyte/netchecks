@@ -7,6 +7,10 @@ A failing check and a check that stopped running need different responses, but a
 result in both cases. The operator exports metrics for each rule of a scheduled `NetworkAssertion` that
 tell them apart.
 
+{% unreleased %}
+These metrics are on `main` and not in a release yet.
+{% /unreleased %}
+
 ---
 
 ## Enable the metrics
@@ -20,12 +24,13 @@ Prometheus, follow the
 | Prometheus name | Value |
 | --- | --- |
 | `netchecks_check_status` | `1` for the current `status` and `0` for the others: `pass`, `fail`, `error` or `unknown` |
-| `netchecks_check_last_run_timestamp_seconds` | When the probe last ran, as Unix time |
+| `netchecks_check_last_run_timestamp_seconds` | When the rule was last checked, or its probe crashed, as Unix time |
 | `netchecks_check_last_success_timestamp_seconds` | When the rule last passed, as Unix time |
 | `netchecks_check_last_duration_seconds` | How long the check took in its last run |
 
-The labels are `assertion_namespace`, `name` (the `NetworkAssertion`) and `rule`. A rule with
-`expected: fail` has the status `pass` when the destination is blocked as expected.
+The labels are `assertion_namespace`, `name` (the `NetworkAssertion`) and `rule`. A template in a rule's name
+is not filled in. A rule with `expected: fail` has the status `pass` when the destination is blocked as
+expected.
 
 If several rules in an assertion have the same name, they share one set of metrics, which shows the worst
 result. Give each rule its own name.
@@ -51,7 +56,7 @@ Checks that have not passed for a day, whether they failed or did not run:
 time() - netchecks_check_last_success_timestamp_seconds > 86400
 ```
 
-Checks that have never completed:
+Checks that have no result for the current version of their assertion, because it is new or was edited:
 
 ```text
 netchecks_check_status{status="unknown"} == 1
@@ -70,18 +75,17 @@ absent(netchecks_check_status)
 | The rule passes | `pass` | Updated | Updated |
 | The rule fails or is inconclusive | `fail` or `error` | Updated | Unchanged |
 | The probe crashes and its Job uses up its retries | `error` | Updated | Unchanged |
-| The probe can't start, for example because a Secret is missing | `error` after the start deadline | Unchanged | Unchanged |
-| A scheduled run is missed, or its probe hangs | Unchanged | Unchanged | Unchanged |
+| The probe can't start or hangs, and reaches its [deadline](/docs/probe-pods#settings-for-all-probes) | `error` | Unchanged | Unchanged |
+| The assertion can't run, for example because its workload is missing | `error` | Unchanged | Unchanged |
+| The assertion is edited | `unknown` until its next run | Unchanged | Unchanged |
+| A scheduled run is missed | Unchanged | Unchanged | Unchanged |
 | The operator restarts or reconciles again | Unchanged | Unchanged | Unchanged |
 
 - **Never completed:** the status is `unknown`, and the other three metrics are absent.
 - **Crashed probe:** the duration is absent until the next run that reports results.
 - **Deleted assertion or rule:** its metrics end. The example collector keeps showing them for up to 5 minutes.
 - **One-time assertions** have no metrics, because they aren't expected to run again. Their results are in the `PolicyReport`.
-
-The start deadline is 5 minutes. Change it with the Helm value `probeConfig.startDeadlineSeconds`, for
-example if new nodes take longer than that to become ready. A probe that starts after the deadline still
-runs, and its result replaces the error.
+- **A `NetworkMatrix`** has no check metrics. See [its alerts](/docs/network-matrix#alerts).
 
 The same values are in the `status.checks` field of the `NetworkAssertion`:
 

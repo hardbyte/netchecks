@@ -1,0 +1,49 @@
+# Check that a Deployment can't reach a database, and that the database is up.
+#
+# Replace the names, and `db.data.svc` with the destination that must be blocked.
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: storefront-egress
+  namespace: storefront
+spec:
+  schedule: "*/15 * * * *"
+  # Run with the labels, service account and other network settings of this workload
+  workloadRef:
+    kind: Deployment
+    name: storefront
+  rules:
+    - name: database-blocked
+      type: tcp
+      host: db.data.svc
+      port: 5432
+      expected: fail
+      # Only pass if this other assertion reached the database at about the same time
+      control:
+        namespace: data
+        assertion: database-is-up
+        rule: database
+        maxAgeSeconds: 1800
+      validate:
+        message: The storefront must not reach the database directly.
+---
+apiVersion: netchecks.io/v1
+kind: NetworkAssertion
+metadata:
+  name: database-is-up
+  namespace: data
+  annotations:
+    # Needed because the assertion that uses this one is in another namespace
+    netchecks.io/allow-control-from: storefront
+spec:
+  schedule: "*/15 * * * *"
+  # A workload that is allowed to connect
+  workloadRef:
+    kind: Deployment
+    name: orders
+  rules:
+    - name: database
+      type: tcp
+      host: db.data.svc
+      port: 5432
+      expected: pass
