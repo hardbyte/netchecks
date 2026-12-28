@@ -155,7 +155,8 @@ def test_survey_shows_which_workloads_can_reach_what(netchecks, k8s_namespace):
     first_round = {job["metadata"]["name"] for job in jobs(k8s_namespace, "survey")}
     kubectl("apply -f -", network_matrix("survey", sources, destinations[2:]))
     matrix = wait_for_ready("survey", "True", "RoundComplete")
-    assert condition(matrix, "UndeclaredAccess") == "False"
+    # Nobody can say who reaches a name that doesn't resolve
+    assert condition(matrix, "UndeclaredAccess") == "Unknown"
     assert set(results("survey")) == {("storefront", "typo"), ("orders", "typo")}
 
     def only_the_last_round_is_left():
