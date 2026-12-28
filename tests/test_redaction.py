@@ -11,7 +11,7 @@ from netcheck.checks.http import MAX_BODY_BYTES
 from netcheck.redaction import Redactor, credentials_of_rule
 from netcheck.runner import run_from_config
 
-SECRET = 'S3cr3t/val"ue&42'
+SECRET = 'S3cr3t/ab"cd&42'
 
 
 @pytest.fixture(autouse=True)
