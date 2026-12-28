@@ -1,9 +1,25 @@
 # Changelog
 
-## [Unreleased]
+## 0.11.0
+
+### Security
+
+- **Values that a rule takes from a Secret are now redacted** ([GHSA-3q24-6hm9-pg8m](https://github.com/hardbyte/netchecks/security/advisories/GHSA-3q24-6hm9-pg8m)) wherever a check repeats them: in URLs, queries, validation patterns, rule names, errors, and responses that echo the request. So are the password in a URL and credentials in request headers. The host and port of a destination stay visible. Results from before the upgrade can still contain such values until the next run, and so can the logs of old probe pods.
+- A destination could keep an earlier `pass` in the PolicyReport by sending a response that was too large to store. Long details are now left out, and if Kubernetes refuses a report anyway, its results become `error`.
+- One `NetworkAssertion` with a field of the wrong type, in any namespace, could stop the operator from reconciling all of them. The operator also logged the contents of every `NetworkAssertion` when that happened.
 
 ### Upgrade notes
 
+- **Helm needs a one-time step to adopt the CRDs.** CRDs installed by chart ≤ 0.3.x carry no Helm ownership metadata, so `helm upgrade` to chart 0.6.0 fails with `invalid ownership metadata` until they are adopted once:
+
+  ```bash
+  for crd in networkassertions.netchecks.io policyreports.wgpolicyk8s.io clusterpolicyreports.wgpolicyk8s.io; do
+    kubectl label crd "$crd" app.kubernetes.io/managed-by=Helm --overwrite
+    kubectl annotate crd "$crd" meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=<namespace> --overwrite
+  done
+  ```
+
+  Alternatively set `crds.install=false` and manage the CRDs outside the chart. Full details in the [chart README](operator/charts/netchecks/README.md).
 - **`expected: fail` on `http` and `tcp` rules can report different results.** These rules used to pass whenever the check did not succeed, so a mistyped hostname or a 403 from a reachable server looked the same as a blocked connection. Without a custom validation rule they now report:
   - `pass` only if a connection was attempted and prevented;
   - `fail` if the destination was reached, including when it answers with an error status or an invalid certificate;
@@ -34,6 +50,8 @@
 - **The NetworkAssertion CRD now validates `spec.rules`.** At least one rule is required, each with a `name` and a supported `type`, and `expected` must be `pass`, `fail` or a template. Existing objects that break these rules stay in the cluster and still get status updates, but have to be corrected before they can be changed. Find them before upgrading, since GitOps tools will fail to sync them.
 - **Probe pods no longer mount the token of their service account**, which they never used. Cloud identities tied to the service account still work.
 - **The operator pod drops all capabilities and uses the `RuntimeDefault` seccomp profile.** To change that, set `operator.securityContext` and `operator.podSecurityContext`.
+- **HTTP response bodies over 1 MiB are no longer in results.** `data['body-omitted']` is set instead of `data.body`, so a pattern that reads the body of such a response is `error`.
+- **A malformed `NetworkAssertion` no longer stops the others from being reconciled.** It gets the reason `InvalidSpec`, and the CRD now also validates `schedule`, `context` and `disableRedaction`.
 
 ### CLI
 
@@ -53,6 +71,7 @@
 - Results of `expected: fail` rules explain a `fail` or `error` in `message`, which the operator copies into the PolicyReport.
 - A validation pattern or template whose `parse_json`, `parse_yaml` or `b64decode` call fails no longer writes a warning to stderr. The warning could quote the input, and it mixed with the JSON results in the probe pod's log.
 - `--should-fail -v` no longer prints that a check worked when it failed as expected, and the reverse.
+- **Dependency refresh** via `uv lock --upgrade`: `common-expression-language` 0.5.6 → 0.8.0, typer 0.25 → 0.27, psycopg 3.3.5, pydantic 2.13.5, requests 2.34.2. The CEL wrapper now handles cel 0.8's `KeyError`/`TypeError` for missing fields and type mismatches, so rules such as `data['status-code'] == 200` still evaluate to `false` (rather than crashing) when a probe never received a response.
 
 ### Operator
 
@@ -86,18 +105,9 @@
 - Deleting a one-time Job after a spec change also deletes its pods. They were left behind, and creating the new Job could fail and be retried.
 - A name that is too long for a Job or CronJob is reported as `InvalidSpec`.
 - `spec.template.spec.runtimeClassName` is applied to probe pods, so probes can run under the same runtime as the workload they stand in for, such as gVisor or Kata Containers. It was ignored before.
-
-### Helm Chart
-
-- `probeConfig.imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity` are passed to the operator. They had no effect before.
-- New values `probeConfig.startDelaySeconds` (5), `probeConfig.recheckDelaySeconds` (10) and `probeConfig.activeDeadlineSeconds` (900).
-- New value `operator.rbac.deletePods` (off by default) for clusters with the `OwnerReferencesPermissionEnforcement` admission plugin, such as OpenShift. Turn it on if you use `spec.workloadRef` with workloads that have a PodDisruptionBudget.
-- `probeConfig.resources` has small default requests. A HorizontalPodAutoscaler stops working if a pod that it selects has none.
-- The CRD of `NetworkMatrix`, and permissions for it and for `ClusterPolicyReport`. If you install the CRDs yourself, add `networkmatrices.netchecks.io`. The operator works without it.
-- The operator's ClusterRole can `get` and `list` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef` and `NetworkMatrix`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.
-- Chart version bumped to **0.6.0**.
-
-## 0.11.0
+- **PolicyReport API version is discovered at runtime** instead of being hardcoded to `wgpolicyk8s.io/v1beta1` ([#347](https://github.com/hardbyte/netchecks/issues/347)). The operator uses `v1beta1` when served and falls back to `v1alpha2`, so it now works when another component's copy of the CRDs (e.g. Kyverno's, which serves only `v1alpha2`) owns the API group. `v1alpha1` is not selected because its result schema differs.
+- A missing `wgpolicyk8s.io` API group (or one serving only unsupported versions) is now reported as a `PolicyReportApiUnavailable` status condition on the NetworkAssertion with an actionable message, and logged at startup, instead of an opaque `404 page not found`.
+- **kube-rs 3.1 → 4.2, k8s-openapi 0.27 → 0.28**, plus a full `cargo update`.
 
 ### Helm Chart
 
@@ -105,28 +115,15 @@
   - `crds.install` (default `true`; the long-documented `installCRDs` is honored as an alias and finally does something),
   - `crds.keep` (default `true`, annotates the CRDs with `helm.sh/resource-policy: keep` so `helm uninstall` leaves them and their `NetworkAssertion`/`PolicyReport` objects in place, as before),
   - `crds.groups.netchecks` / `crds.groups.wgpolicyk8s` to skip either API group, e.g. when Kyverno, Trivy or Kubescape already own the shared `wgpolicyk8s.io` CRDs.
-- **Upgrade note — one-time adoption step.** CRDs installed by chart ≤ 0.3.x carry no Helm ownership metadata, so `helm upgrade` to chart 0.4+ fails with `invalid ownership metadata` until they are adopted once:
-
-  ```bash
-  for crd in networkassertions.netchecks.io policyreports.wgpolicyk8s.io clusterpolicyreports.wgpolicyk8s.io; do
-    kubectl label crd "$crd" app.kubernetes.io/managed-by=Helm --overwrite
-    kubectl annotate crd "$crd" meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=<namespace> --overwrite
-  done
-  ```
-
-  Alternatively set `crds.install=false` and manage the CRDs outside the chart. Full details in the [chart README](operator/charts/netchecks/README.md).
 - Removed a duplicate `policyreports.wgpolicyk8s.io` definition that was shipped inside `clusterpolicyreports.yaml`.
-- Chart version bumped to **0.5.0**, `appVersion` to 0.11.0. Maintainer entry changed to the GitHub username `hardbyte` (required by chart-testing's maintainer validation).
-
-### Operator
-
-- **PolicyReport API version is discovered at runtime** instead of being hardcoded to `wgpolicyk8s.io/v1beta1` ([#347](https://github.com/hardbyte/netchecks/issues/347)). The operator uses `v1beta1` when served and falls back to `v1alpha2`, so it now works when another component's copy of the CRDs (e.g. Kyverno's, which serves only `v1alpha2`) owns the API group. `v1alpha1` is not selected because its result schema differs.
-- A missing `wgpolicyk8s.io` API group (or one serving only unsupported versions) is now reported as a `PolicyReportApiUnavailable` status condition on the NetworkAssertion with an actionable message, and logged at startup, instead of an opaque `404 page not found`.
-- **kube-rs 3.1 → 4.2, k8s-openapi 0.27 → 0.28**, plus a full `cargo update`.
-
-### CLI
-
-- **Dependency refresh** via `uv lock --upgrade`: `common-expression-language` 0.5.6 → 0.8.0, typer 0.25 → 0.27, psycopg 3.3.5, pydantic 2.13.5, requests 2.34.2. The CEL wrapper now handles cel 0.8's `KeyError`/`TypeError` for missing fields and type mismatches, so rules such as `data['status-code'] == 200` still evaluate to `false` (rather than crashing) when a probe never received a response.
+- Maintainer entry changed to the GitHub username `hardbyte` (required by chart-testing's maintainer validation).
+- `probeConfig.imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations` and `affinity` are passed to the operator. They had no effect before.
+- New values `probeConfig.startDelaySeconds` (5), `probeConfig.recheckDelaySeconds` (10) and `probeConfig.activeDeadlineSeconds` (900).
+- New value `operator.rbac.deletePods` (off by default) for clusters with the `OwnerReferencesPermissionEnforcement` admission plugin, such as OpenShift. Turn it on if you use `spec.workloadRef` with workloads that have a PodDisruptionBudget.
+- `probeConfig.resources` has small default requests. A HorizontalPodAutoscaler stops working if a pod that it selects has none.
+- The CRD of `NetworkMatrix`, and permissions for it and for `ClusterPolicyReport`. If you install the CRDs yourself, add `networkmatrices.netchecks.io`. The operator works without it.
+- The operator's ClusterRole can `get` and `list` Deployments, StatefulSets and DaemonSets, and `patch` pods, for `spec.workloadRef` and `NetworkMatrix`. It no longer has permissions that weren't used, such as deleting ConfigMaps, changing NetworkAssertions and creating events.
+- Chart version **0.6.0**, `appVersion` 0.11.0.
 
 ### Static manifests
 

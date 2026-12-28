@@ -418,7 +418,7 @@ jobs:
 
       - name: Fetch kind cilium config
         run: |
-          curl -LO https://raw.githubusercontent.com/cilium/cilium/${{ env.cilium_version }}/Documentation/installation/kind-config.yaml
+          curl -LO --fail --retry 5 https://raw.githubusercontent.com/cilium/cilium/${{ env.cilium_version }}/Documentation/installation/kind-config.yaml
 
       - name: Create kind cluster
         uses: helm/kind-action@v1

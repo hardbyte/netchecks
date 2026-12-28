@@ -79,10 +79,11 @@ def test_use_external_secret_data(netchecks, k8s_namespace, test_file_path):
         test_data = json.loads(result["properties"]["data"])
         assert test_data["status-code"] == 200
 
-        # Test data should be a string containing JSON returned by the server which should include the header
-        # we injected from the secret
+        # The server returns the header with the value from the Secret. The pattern of the rule compares them,
+        # so a pass shows that the value was sent. The report must not contain it.
         data = json.loads(test_data["body"])
-        assert data["headers"]["X-Netcheck-Header"] == "kq4gihvszzgn1p0r"
+        assert data["headers"]["X-Netcheck-Header"] == "REDACTED"
+        assert "kq4gihvszzgn1p0r" not in json.dumps(result)
 
     # Delete the network assertion
     subprocess.run(

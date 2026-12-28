@@ -10,6 +10,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use kube::api::ListParams;
+use kube::core::error_boundary::DeserializeGuard;
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{watcher, Controller};
 use kube::{Api, Client, ResourceExt};
@@ -28,7 +29,7 @@ use netchecks_operator::watch_backoff::WatchBackoff;
 ///
 /// Only decides what to reconcile. Whether the Job really belongs to the assertion
 /// is checked before its results are used.
-fn assertion_of_job(job: Job) -> Option<ObjectRef<NetworkAssertion>> {
+fn assertion_of_job(job: Job) -> Option<ObjectRef<DeserializeGuard<NetworkAssertion>>> {
     if job.labels().contains_key(MATRIX_LABEL) {
         return None;
     }
@@ -136,7 +137,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Watch all NetworkAssertion resources across all namespaces.
-    let network_assertions: Api<NetworkAssertion> = Api::all(client.clone());
+    let network_assertions: Api<DeserializeGuard<NetworkAssertion>> = Api::all(client.clone());
     let jobs: Api<Job> = Api::all(client.clone());
     let cronjobs: Api<CronJob> = Api::all(client);
 
@@ -151,7 +152,8 @@ async fn main() -> anyhow::Result<()> {
         assertions
             .state()
             .iter()
-            .flat_map(|na| scheduled_checks(na))
+            .filter_map(|na| na.0.as_ref().ok())
+            .flat_map(scheduled_checks)
             .collect()
     });
 
