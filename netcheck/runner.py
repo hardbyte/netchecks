@@ -444,6 +444,10 @@ def _reason_result_is_unproven(
             return f"Could not evaluate the validation rule: {evaluation.error}"
         return None
 
+    # The rule might have been true for the body that wasn't kept
+    if "body-omitted" in data and evaluation.error == "missing key 'body'":
+        return f"Could not evaluate the validation rule: the response body is {data['body-omitted']}"
+
     # A rule such as `data.connected == false` is also true when no connection was attempted. Accept
     # that only if the rule depends on the outcome, so that another outcome would change its answer.
     if test_type in ("http", "tcp") and evaluation.passed and data.get("outcome") == Outcome.inconclusive:

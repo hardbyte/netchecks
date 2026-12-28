@@ -164,8 +164,11 @@ def test_large_body_is_omitted(server, run):
     assert result["status"] == "pass"
     assert "body" not in result["data"]
     # The rest of the body could decide this either way
-    result, _ = run({"url": large, "validation": "data.body.contains('y')", "expected": "fail"})
-    assert result["status"] == "error"
+    for expected in ("pass", "fail"):
+        result, _ = run({"url": large, "validation": "data.body.contains('y')", "expected": expected})
+        assert result["status"] == "error"
+    result, _ = run({"url": large, "validation": "data.headers['X-Missing'] == 'y'"})
+    assert result["status"] == "fail"
 
     result, _ = run({"url": large, "expected": "fail"})
     assert result["status"] == "fail"
