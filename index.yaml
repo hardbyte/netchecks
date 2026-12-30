@@ -4,6 +4,100 @@ entries:
   - annotations:
       artifacthub.io/category: security
       artifacthub.io/changes: |
+        - kind: security
+          description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
+        - kind: changed
+          description: "The NetworkAssertion CRD validates spec.rules: at least one rule is required, each with a name and a supported type, and expected must be pass, fail or a template."
+        - kind: added
+          description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get and list on those kinds."
+        - kind: added
+          description: "NetworkMatrix (netchecks.io/v1alpha1) checks which workloads can reach which destinations, and which must not, and writes the results to a ClusterPolicyReport. Adds its CRD, and permissions for both kinds."
+        - kind: added
+          description: "control on expected: fail rules requires evidence from another NetworkAssertion that the blocked destination is up."
+        - kind: changed
+          description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
+        - kind: added
+          description: "probeConfig.startDelaySeconds (5) gives network policies time to apply before the first check, and probeConfig.activeDeadlineSeconds (900) limits how long a run can take."
+        - kind: added
+          description: "probeConfig.recheckDelaySeconds (10) sets how long a probe waits before it checks blocked destinations again. 0 turns this off."
+        - kind: changed
+          description: "probeConfig.resources has small default requests, so that probes don't stop a HorizontalPodAutoscaler that selects them."
+        - kind: changed
+          description: "The ClusterRole gains patch on pods, to remove a workload's labels from finished probe pods, and loses permissions that the operator doesn't use."
+        - kind: added
+          description: "operator.rbac.deletePods, off by default, lets PodDisruptionBudgets ignore finished probes on clusters such as OpenShift that restrict changes to owner references."
+        - kind: fixed
+          description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
+        - kind: security
+          description: "The operator pod meets the restricted Pod Security Standard by default: it runs without capabilities and with the RuntimeDefault seccomp profile."
+        - kind: security
+          description: "Probe pods no longer mount the token of their service account."
+      artifacthub.io/crds: |
+        - kind: NetworkAssertion
+          version: v1
+          name: networkassertions.netchecks.io
+          displayName: Network Assertion
+          description: NetworkAssertion is the Schema for the networkassertions API
+        - kind: NetworkMatrix
+          version: v1alpha1
+          name: networkmatrices.netchecks.io
+          displayName: Network Matrix
+          description: Checks which workloads can reach which destinations
+      artifacthub.io/crdsExamples: |
+        - apiVersion: netchecks.io/v1
+          kind: NetworkAssertion
+          metadata:
+            name: http-should-work
+            annotations:
+              description: Assert pod can connect to k8s API
+          spec:
+            template:
+              metadata:
+                labels:
+                  optional-label: applied-to-test-pod
+                annotations:
+                  my: override-annotation
+            rules:
+              - name: kubernetes-version
+                type: http
+                url: https://kubernetes.default.svc/version
+                verify-tls-cert: false
+                expected: pass
+                validate:
+                  message: Http request to Kubernetes API should succeed.
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://netchecks.io
+      artifacthub.io/operator: "true"
+      artifacthub.io/operatorCapabilities: Deep Insights
+      artifacthub.io/prerelease: "false"
+    apiVersion: v2
+    appVersion: 0.11.0
+    created: "2026-12-30T07:54:05.646450516Z"
+    dependencies:
+    - condition: policy-reporter.enabled
+      name: policy-reporter
+      repository: https://kyverno.github.io/policy-reporter
+      version: 3.7.4
+    description: Netchecks proactively verifies whether your security controls are
+      working as intended.
+    digest: 2bdeac4435c246addb06291f474ce76f678bc60c2685571ade5989559dda647f
+    icon: https://raw.githubusercontent.com/hardbyte/netchecks/main/.github/logo.png
+    maintainers:
+    - email: brian@hardbyte.nz
+      name: hardbyte
+      url: hardbyte.nz
+    name: netchecks
+    sources:
+    - https://github.com/hardbyte/netchecks
+    type: application
+    urls:
+    - https://github.com/hardbyte/netchecks/releases/download/netchecks-0.6.0/netchecks-0.6.0.tgz
+    version: 0.6.0
+  - annotations:
+      artifacthub.io/category: security
+      artifacthub.io/changes: |
         - kind: added
           description: "PostgreSQL probe types: postgres (SQL assertions) and postgres-grants (effective privilege checks using has_*_privilege)."
         - kind: security
@@ -1345,4 +1439,4 @@ entries:
     urls:
     - https://github.com/hardbyte/netchecks/releases/download/netchecks-0.1.2/netchecks-0.1.2.tgz
     version: 0.1.2
-generated: "2026-05-14T21:12:20.071971611Z"
+generated: "2026-12-30T07:54:05.646551317Z"
