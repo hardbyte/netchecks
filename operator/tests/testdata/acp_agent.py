@@ -41,9 +41,13 @@ def fetch(url, call_id, title=None):
     assert answer["result"]["outcome"] == {"outcome": "selected", "optionId": "ok"}, answer
     update(sessionUpdate="tool_call", **tool_call)
     try:
-        return opener.open(url, timeout=3).read().decode()
+        status, output = "completed", opener.open(url, timeout=3).read().decode()
     except OSError as error:
-        return str(error)
+        status, output = "failed", str(error)
+    # The end of the secret is in the part that is cut off
+    output += "." * (1996 - len(output)) + os.environ.get("KEY", "")
+    content = [{"type": "content", "content": {"type": "text", "text": output}}]
+    update(sessionUpdate="tool_call_update", toolCallId=call_id, status=status, content=content)
 
 
 def warm_up():

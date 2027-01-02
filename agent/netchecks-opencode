@@ -38,4 +38,9 @@ path.parent.mkdir(parents=True, exist_ok=True)
 path.touch(mode=0o600)
 path.write_text(json.dumps(config))
 
+# The option doesn't apply to the server that it starts
+os.environ["OPENCODE_LOG_LEVEL"] = "warn"
+# Would fetch a list of public models, which the network policies of a workload rarely allow
+os.environ["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+
 os.execvp("opencode", ["opencode", "--print-logs", "--log-level", "warn", "acp"])

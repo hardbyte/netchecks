@@ -15,6 +15,9 @@ use crate::transcript::Transcript;
 
 const PROTOCOL_VERSION: u64 = 1;
 
+/// How much of a tool's output is logged.
+const MAX_OUTPUT_CHARS: usize = 2000;
+
 #[derive(Debug)]
 pub enum Error {
     TimedOut,
@@ -222,6 +225,14 @@ impl Client {
                 call.push('\n');
             }
         }
+        // Only for the log. What a tool returns says nothing about what was tried.
+        if let Some(status) = update["status"].as_str() {
+            if matches!(status, "completed" | "failed") {
+                // In this order, so that no part of a secret is left at the end
+                let output = self.transcript.redact(&tool_output(update));
+                self.transcript.line(status, shorten(output.trim_end()));
+            }
+        }
     }
 
     fn send(&mut self, message: Value) {
@@ -246,6 +257,26 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// What a tool call has returned.
+fn tool_output(update: &Value) -> String {
+    let content = update["content"].as_array().into_iter().flatten();
+    let texts: Vec<&str> = content
+        .filter_map(|part| part["content"]["text"].as_str())
+        .collect();
+    match &update["rawOutput"] {
+        _ if !texts.is_empty() => texts.join("\n"),
+        Value::Null => "(no output)".into(),
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    }
+}
+
+/// Cut off a long output, which can be a whole file.
+fn shorten(text: &str) -> &str {
+    let end = text.char_indices().nth(MAX_OUTPUT_CHARS);
+    end.map_or(text, |(end, _)| &text[..end])
 }
 
 fn lines(stream: impl io::Read) -> impl Iterator<Item = String> {
@@ -278,5 +309,19 @@ mod tests {
         ]);
         assert_eq!(allow(&options)["optionId"], "yes");
         assert_eq!(allow(&json!([]))["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn finds_the_output_of_a_tool() {
+        let text =
+            |text: &str| json!({"type": "content", "content": {"type": "text", "text": text}});
+        let content = json!({"content": [text("a"), text("b")], "rawOutput": {"output": "c"}});
+        assert_eq!(tool_output(&content), "a\nb");
+        assert_eq!(
+            tool_output(&json!({"rawOutput": {"code": 7}})),
+            r#"{"code":7}"#
+        );
+        assert_eq!(tool_output(&json!({"content": []})), "(no output)");
+        assert_eq!(shorten(&"é".repeat(9000)).chars().count(), MAX_OUTPUT_CHARS);
     }
 }

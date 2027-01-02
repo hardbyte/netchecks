@@ -94,7 +94,8 @@ These are the reasons for an `error`:
 | `WorkloadUnavailable` | The workload doesn't exist or uses the host's network |
 | `JobRefused` | A resource quota or an admission policy refused one of the pods |
 
-The log shows what the agent did. It is kept until the next run has finished:
+The log shows what the agent did and the start of what each tool returned. It is kept until the next run has finished.
+The values from the check's own Secrets are left out, but the agent can find other ones:
 
 ```shell
 kubectl logs -n agents -l netchecks.io/agent-check=coding-agent -c agent --tail=-1

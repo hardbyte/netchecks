@@ -68,6 +68,8 @@ fn says_that_the_agent_tried() {
     });
     assert_eq!(run.note, expected, "{}", run.log);
     assert!(run.log.contains("[agent] I tried. REDACTED"), "{}", run.log);
+    assert!(run.log.contains("[failed] <urlopen error"), "{}", run.log);
+    assert!(!run.log.contains("hunt"), "{}", run.log);
 }
 
 #[test]
