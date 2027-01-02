@@ -14,7 +14,9 @@ Netchecks is released via GitHub Actions. To make a release
 - Make a PR against the `main` branch, merge it, and wait for CI on `main` to pass.
 - Push the tag `v<semver>`. The release workflow publishes the images, the PyPI package, the Helm chart and the GitHub
   release. Don't publish a GitHub release by hand to create the tag, because that makes it public before any check has run.
-- After the release is published, set `LATEST_RELEASE` in `docs/src/lib/release.js` to the new version and remove the
-  `unreleased` tags from docs for features it includes.
+
+The docs site deploys from `main`, so it can describe features that aren't released yet. Say which version adds them
+with a `before` tag, as `docs/src/pages/docs/network-matrix.md` does. The note stays true after the release, so a release
+needs no change to the docs.
 
 Note that the version needs to follow [semantic versioning](https://semver.org/).

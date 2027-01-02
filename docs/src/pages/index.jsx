@@ -5,7 +5,6 @@ import { Fence } from '@/components/Fence'
 import { Footer } from '@/components/Footer'
 import { PathBoard } from '@/components/home/PathBoard'
 import { SiteHeader } from '@/components/SiteHeader'
-import { LATEST_RELEASE } from '@/lib/release'
 
 const title = 'Netchecks: test what your network policies actually block'
 const description =
@@ -310,10 +309,17 @@ export default function IndexPage() {
                 <Fence language="shell">{install}</Fence>
               </div>
               <p className={`mt-4 ${body}`}>
-                Latest release: {LATEST_RELEASE}.{' '}
                 <Link href="/docs/getting-started" className={link}>
                   Write your first assertion
+                </Link>{' '}
+                or read the{' '}
+                <Link
+                  href="https://github.com/hardbyte/netchecks/releases/latest"
+                  className={link}
+                >
+                  latest release notes
                 </Link>
+                .
               </p>
             </div>
             <div className="min-w-0">
