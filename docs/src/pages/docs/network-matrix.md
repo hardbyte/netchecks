@@ -7,9 +7,9 @@ A `NetworkMatrix` lists workloads and destinations. Netchecks tries to reach eve
 and reports which ones it reached. You then declare which access is right, one destination at a time, until everything
 else has to be blocked.
 
-{% unreleased %}
+{% before version="0.11.0" %}
 There is no `NetworkMatrix` resource.
-{% /unreleased %}
+{% /before %}
 
 ---
 

@@ -6,7 +6,7 @@ description: Alerting with Netchecks and Kyverno Policy Reporter
 
 In this documentation, we'll cover how to set up alerting using Netchecks, Kyverno Policy Reporter, Prometheus, and Grafana.
 
-To also alert on checks that stopped running, use the operator's own [check metrics](/docs/check-metrics) (unreleased).
+To also alert on checks that stopped running, use the operator's own [check metrics](/docs/check-metrics).
 
 ---
 
@@ -56,10 +56,6 @@ spec:
         summary: Policy is failing (instance {{ $labels.instance }})
         description: "Policy {{ $labels.name }} is failing or inconclusive.\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
 ```
-
-{% unreleased %}
-Rules that report `error` for an inconclusive check. The alert above is safe to use with either version.
-{% /unreleased %}
 
 This configuration defines an alerting rule *FailingPolicy*. The rule triggers a warning alert when any 
 policy reports a failure, or an error because a check was inconclusive. The alert includes details about the failing policy, its value, and associated labels.

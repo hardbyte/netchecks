@@ -11,10 +11,6 @@ access: name the workload in `spec.workloadRef`, or set them yourself in `spec.t
 
 ## Copying from a workload
 
-{% unreleased %}
-`workloadRef` is ignored. Set the fields yourself in `spec.template`.
-{% /unreleased %}
-
 ```yaml
 apiVersion: netchecks.io/v1
 kind: NetworkAssertion
@@ -70,19 +66,14 @@ in `spec.template`.
 | `metadata.annotations` | Match settings that other controllers read from annotations |
 | `spec.serviceAccountName` | Run with your workload's identity |
 | `spec.nodeSelector` | Run on the same nodes |
-| `spec.tolerations` (unreleased) | Run on nodes with taints |
-| `spec.affinity` (unreleased) | Run on nodes chosen by affinity rules |
-| `spec.runtimeClassName` (unreleased) | Run under the same container runtime, such as gVisor or Kata Containers |
+| `spec.tolerations` | Run on nodes with taints |
+| `spec.affinity` | Run on nodes chosen by affinity rules |
+| `spec.runtimeClassName` | Run under the same container runtime, such as gVisor or Kata Containers |
 
 Other fields in the template are ignored. In particular, the author of a `NetworkAssertion` can't change
 the security context, use the host's network or add containers.
 
 ## Which labels to copy
-
-{% unreleased %}
-There is no `netchecks.io/assertion` label. For a scheduled assertion, don't replace `app.kubernetes.io/name` or
-`app.kubernetes.io/instance`, because the operator then doesn't find its results.
-{% /unreleased %}
 
 If you don't use `workloadRef`, copy every label that a network policy could select on. That often includes
 `app.kubernetes.io/name` and `app.kubernetes.io/instance`, which Helm charts set on their pods. Netchecks sets
@@ -95,21 +86,12 @@ kubectl get pods -l netchecks.io/assertion=<network-assertion>
 
 ### Services don't send traffic to probes
 
-{% unreleased %}
-Probe pods have no readiness gate, so Services can send them traffic while they run.
-{% /unreleased %}
-
 With your workload's labels, a probe pod is also selected by your workload's Services. Probe pods have a
 [readiness gate](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-readiness-gate),
 `netchecks.io/accepts-traffic`, that is never satisfied. They are therefore never ready, and Services leave
 them out of their endpoints. The exception is a Service with `publishNotReadyAddresses: true`.
 
 ### Other selectors
-
-{% unreleased %}
-Finished probe pods keep their labels, so the first two effects last until the probe's Job is deleted. The chart
-doesn't set default requests either.
-{% /unreleased %}
 
 These also see a probe pod that has your workload's labels, for as long as the probe's Job is running:
 
@@ -140,10 +122,6 @@ network policies don't.
 
 ## Security context
 
-{% unreleased %}
-Probe pods run as root and are rejected in namespaces that enforce the `restricted` standard.
-{% /unreleased %}
-
 Probe pods meet the `restricted`
 [Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/). They run as
 a non-root user with a read-only filesystem and no capabilities. To change this for all probes, set
@@ -162,10 +140,6 @@ The probe pod doesn't mount the token of its service account, since it doesn't u
 identities that are tied to a service account, such as IAM roles, still work.
 
 ## Settings for all probes
-
-{% unreleased %}
-Only `probeConfig.resources` is applied.
-{% /unreleased %}
 
 The Helm chart also applies `probeConfig.podAnnotations`, `nodeSelector`, `tolerations`, `affinity`,
 `imagePullSecrets` and `resources` to every probe pod. The template of a `NetworkAssertion` adds to the
@@ -195,21 +169,12 @@ pulled. Every rule is then reported as `error`. A scheduled run is skipped while
 
 ## Names
 
-{% unreleased %}
-The operator overwrites or deletes an unrelated object that has the name of a `NetworkAssertion`. Use names that
-nothing else in the namespace uses.
-{% /unreleased %}
-
 The operator creates a ConfigMap, a Job or CronJob, and a `PolicyReport` with the name of the
 `NetworkAssertion`. If one of them already exists and belongs to something else, the operator changes
 nothing and reports the reason `NameConflict` in the assertion's status. Names can have at most 63
 characters, or 52 with a `schedule`.
 
 ## Testing a sandboxed workload
-
-{% unreleased %}
-`runtimeClassName` is ignored in the current release. The other fields work.
-{% /unreleased %}
 
 AI agents and other untrusted code often run under a sandboxed runtime, which can have its own network
 stack. This example checks what a pod with an agent's labels, service account and runtime can reach:
