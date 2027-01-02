@@ -2307,6 +2307,9 @@ mod tests {
             probe_image_pull_policy: "IfNotPresent".to_string(),
             probe_resources: None,
             probe_pod: ProbePodConfig::default(),
+            agent_image: "ghcr.io/hardbyte/netchecks-agent:test".to_string(),
+            agent_image_pull_policy: "IfNotPresent".to_string(),
+            agent_resources: None,
             policy_report_max_results: 100,
         }
     }

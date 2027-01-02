@@ -40,7 +40,7 @@ netcheck = "netcheck.cli:app"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["netcheck", "netcheck.*"]
-exclude = ["operator", "scripts", "tests", "docs"]
+exclude = ["operator", "scripts", "tests", "docs", "agent", "agent-driver"]
 
 
 [build-system]

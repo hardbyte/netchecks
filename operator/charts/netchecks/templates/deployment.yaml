@@ -69,6 +69,14 @@ spec:
             - name: PROBE_RESOURCES
               value: {{ toJson . | quote }}
             {{- end }}
+            - name: AGENT_IMAGE
+              value: "{{ .Values.agentConfig.image.repository }}:{{ .Values.agentConfig.image.tag | default .Chart.AppVersion }}"
+            - name: AGENT_IMAGE_PULL_POLICY
+              value: {{ .Values.agentConfig.image.pullPolicy | quote }}
+            {{- with .Values.agentConfig.resources }}
+            - name: AGENT_RESOURCES
+              value: {{ toJson . | quote }}
+            {{- end }}
       {{- with .Values.operator.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

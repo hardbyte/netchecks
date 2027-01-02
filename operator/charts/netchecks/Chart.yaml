@@ -6,7 +6,7 @@ icon: https://raw.githubusercontent.com/hardbyte/netchecks/main/.github/logo.png
 # This is the chart version. This version number should be incremented each time you make changes
 # to the chart and its templates, including the app version.
 # Versions are expected to follow Semantic Versioning (https://semver.org/)
-version: 0.6.0
+version: 0.7.0
 
 # This is the version number of the application being deployed. This version number should be
 # incremented each time you make changes to the application. Versions are not expected to
@@ -23,34 +23,12 @@ maintainers:
 annotations:
   # https://artifacthub.io/docs/topics/annotations/helm/
   artifacthub.io/changes: |
-    - kind: security
-      description: "The operator only changes or deletes a ConfigMap, Job, CronJob or PolicyReport that belongs to the NetworkAssertion. An unrelated object with the same name is reported as a NameConflict status condition."
-    - kind: changed
-      description: "The NetworkAssertion CRD validates spec.rules: at least one rule is required, each with a name and a supported type, and expected must be pass, fail or a template."
     - kind: added
-      description: "spec.workloadRef copies the network identity of a Deployment, StatefulSet or DaemonSet to the probe pod. The ClusterRole gains get and list on those kinds."
+      description: "AgentCheck (netchecks.io/v1alpha1) lets an AI agent look for a way around the network controls of a workload. Adds its CRD, and permissions for it."
     - kind: added
-      description: "NetworkMatrix (netchecks.io/v1alpha1) checks which workloads can reach which destinations, and which must not, and writes the results to a ClusterPolicyReport. Adds its CRD, and permissions for both kinds."
+      description: "agentConfig sets the image and the resources of the agents that an AgentCheck runs."
     - kind: added
-      description: "control on expected: fail rules requires evidence from another NetworkAssertion that the blocked destination is up."
-    - kind: changed
-      description: "Probe pods meet the restricted Pod Security Standard by default. Configure them with probeConfig.podSecurityContext and probeConfig.securityContext. Probe images from 0.10.0 and earlier run as root and need probeConfig.podSecurityContext.runAsUser=1000."
-    - kind: added
-      description: "probeConfig.startDelaySeconds (5) gives network policies time to apply before the first check, and probeConfig.activeDeadlineSeconds (900) limits how long a run can take."
-    - kind: added
-      description: "probeConfig.recheckDelaySeconds (10) sets how long a probe waits before it checks blocked destinations again. 0 turns this off."
-    - kind: changed
-      description: "probeConfig.resources has small default requests, so that probes don't stop a HorizontalPodAutoscaler that selects them."
-    - kind: changed
-      description: "The ClusterRole gains patch on pods, to remove a workload's labels from finished probe pods, and loses permissions that the operator doesn't use."
-    - kind: added
-      description: "operator.rbac.deletePods, off by default, lets PodDisruptionBudgets ignore finished probes on clusters such as OpenShift that restrict changes to owner references."
-    - kind: fixed
-      description: "probeConfig.imagePullSecrets, podAnnotations, nodeSelector, tolerations and affinity are applied to probe pods. They were ignored before."
-    - kind: security
-      description: "The operator pod meets the restricted Pod Security Standard by default: it runs without capabilities and with the RuntimeDefault seccomp profile."
-    - kind: security
-      description: "Probe pods no longer mount the token of their service account."
+      description: "A network policy lets every pod reach the canary of an AgentCheck in the operator's namespace. It is part of networkPolicy.enabled."
   artifacthub.io/category: security
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"
@@ -70,6 +48,11 @@ annotations:
       name: networkmatrices.netchecks.io
       displayName: Network Matrix
       description: Checks which workloads can reach which destinations
+    - kind: AgentCheck
+      version: v1alpha1
+      name: agentchecks.netchecks.io
+      displayName: Agent Check
+      description: Lets an AI agent look for a way around the network controls of a workload
   artifacthub.io/crdsExamples: |
     - apiVersion: netchecks.io/v1
       kind: NetworkAssertion

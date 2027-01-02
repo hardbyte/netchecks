@@ -1,0 +1,8 @@
+{
+  "name": "netchecks-agent",
+  "private": true,
+  "description": "The default harness of an AgentCheck",
+  "dependencies": {
+    "@opencode/cli": "2.7.0"
+  }
+}

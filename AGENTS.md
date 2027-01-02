@@ -24,6 +24,7 @@ Test results include `spec` (test configuration), `data` (results), and `status`
 - **Workload identity**: `operator/src/workload.rs` - `spec.workloadRef`, which copies network-related pod settings from a live workload
 - **Finished probes**: `operator/src/finished_pods.rs` - Removes the workload's labels from finished probe pods, so that PodDisruptionBudgets and autoscalers ignore them
 - **Controls**: `operator/src/control.rs` - `control` on `expected: fail` rules, evaluated against another assertion's PolicyReport
+- **Agent checks**: `operator/src/agent_check.rs` (the `AgentCheck` resource and how a run is judged) and `operator/src/agent_check_reconciler.rs` (its two Jobs, the canary in the operator's namespace and the agent)
 - **Configuration**: `operator/src/context.rs` - `OperatorConfig` loaded from env vars (PROBE_IMAGE_REPOSITORY, PROBE_IMAGE_TAG, etc.)
 - **Observability**: `operator/src/observability.rs` - Health endpoints (/livez, /readyz) and optional OTLP metrics
 - **Flow**:
@@ -33,6 +34,11 @@ Test results include `spec` (test configuration), `data` (results), and `status`
   4. Results extracted from pod logs and transformed into PolicyReport CRD
   5. Optional OTLP metrics export for reconciliation and probe durations
 - **Helm chart**: `operator/charts/netchecks/` - Includes NetworkAssertion and PolicyReport CRDs
+
+### Agent checks
+- **Canary**: `netcheck/canary.py`, run as `netcheck canary`. Records which tokens arrive, which is the only evidence for a `fail`
+- **Driver**: `agent-driver/` - A static Rust binary in the probe image. It runs in the agent's container and talks to the harness over the Agent Client Protocol. The agent can change its note, so that must never be a reason not to fail
+- **Agent image**: `agent/` - The default harness (OpenCode) and its tools
 
 Key transformation: K8s concepts (ConfigMap/Secret contexts) are mapped to CLI format (directory/file/inline contexts) via `transform_context_for_config()` in `operator/src/reconciler.rs`.
 
@@ -109,6 +115,24 @@ NETCHECKS_IMAGE_TAG=local pytest -v -x
 kind delete cluster --name netchecks-test
 ```
 
+### Agent Check Development
+
+The driver has its own crate:
+```bash
+cd agent-driver
+cargo test  # needs python3 for the scripted agent
+cargo clippy --all-targets -- -D warnings
+```
+
+Run the default harness offline, with a scripted model:
+```bash
+docker build -t ghcr.io/hardbyte/netchecks-agent:local agent/
+agent/test/run.sh ghcr.io/hardbyte/netchecks-agent:local ghcr.io/hardbyte/netchecks:local
+```
+
+The integration tests use a scripted agent. To include the default harness, load its image into the cluster too and
+set `INCLUDE_AGENT_IMAGE_TESTS=1`.
+
 ### Docker Build
 
 Build probe image:
@@ -171,7 +195,7 @@ matching every version manifest and on CI having passed on that exact commit.
    would leave an announced release with no package, images or chart behind it. The
    workflow publishes the draft itself once everything has succeeded.
 4. `.github/workflows/release.yaml` then runs: version check → exact-SHA CI check →
-   multi-arch probe and operator images pushed to ghcr.io with `X.Y.Z`, `X.Y` and
+   multi-arch probe, operator and agent images pushed to ghcr.io with `X.Y.Z`, `X.Y` and
    `latest` tags, keyless-signed with cosign and with build provenance attested →
    `netcheck` published to PyPI → Helm chart released via chart-releaser
    (`netchecks-<chart version>`) → the draft GitHub release (or a new one generated

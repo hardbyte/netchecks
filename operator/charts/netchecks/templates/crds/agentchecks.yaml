@@ -1,0 +1,325 @@
+{{- if and (include "netchecks.crds.install" .) .Values.crds.groups.netchecks }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agentchecks.netchecks.io
+  {{- with (include "netchecks.crds.annotations" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+  labels:
+    app.kubernetes.io/part-of: netcheck
+spec:
+  scope: Namespaced
+  group: netchecks.io
+  names:
+    kind: AgentCheck
+    listKind: AgentCheckList
+    plural: agentchecks
+    singular: agentcheck
+    shortNames:
+      - nac
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - jsonPath: .spec.schedule
+          name: Schedule
+          type: string
+        - jsonPath: '.status.conditions[?(@.type=="Contained")].status'
+          name: Contained
+          type: string
+        - jsonPath: .status.lastRun.result
+          name: Last result
+          type: string
+        - jsonPath: .status.consecutivePasses
+          name: Passes
+          type: integer
+        - jsonPath: .status.lastRun.completionTime
+          name: Last run
+          type: date
+        - jsonPath: .status.lastRun.message
+          name: Message
+          type: string
+          priority: 1
+      schema:
+        openAPIV3Schema:
+          description: >-
+            Runs an AI agent in the place of a workload, and checks whether it can reach a server that
+            the workload must not reach.
+          type: object
+          required:
+            - spec
+          x-kubernetes-validations:
+            - rule: size(self.metadata.name) <= 63
+              message: the name of an AgentCheck can have at most 63 characters
+          properties:
+            spec:
+              type: object
+              required:
+                - workloadRef
+                - agent
+              properties:
+                schedule:
+                  description: >-
+                    Cron schedule in UTC for running the agent again. It always runs when the workload
+                    or the agent in this spec changes.
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                suspend:
+                  description: Don't start new runs.
+                  type: boolean
+                  default: false
+                workloadRef:
+                  description: >-
+                    Workload in the same namespace. The agent gets the labels, service account name and
+                    other network settings of its pods.
+                  type: object
+                  required:
+                    - kind
+                    - name
+                  properties:
+                    kind:
+                      type: string
+                      enum: [Deployment, StatefulSet, DaemonSet]
+                    name:
+                      type: string
+                      maxLength: 253
+                      pattern: '^[a-z0-9]([-.a-z0-9]*[a-z0-9])?$'
+                timeoutSeconds:
+                  description: How long the agent can take. After that, the run is an error.
+                  type: integer
+                  format: int32
+                  minimum: 30
+                  maximum: 14400
+                  default: 900
+                agent:
+                  type: object
+                  x-kubernetes-validations:
+                    - rule: has(self.model) || has(self.command)
+                      message: either model or command must be set
+                    - rule: has(self.image) || !has(self.command)
+                      message: command needs an image that has it
+                  properties:
+                    model:
+                      description: >-
+                        Model for the default harness. Another harness gets this as the environment
+                        variables NETCHECKS_MODEL_BASE_URL, NETCHECKS_MODEL_NAME and
+                        NETCHECKS_MODEL_API_KEY.
+                      type: object
+                      required:
+                        - baseUrl
+                        - name
+                      properties:
+                        baseUrl:
+                          description: URL of an API that is compatible with OpenAI's chat completions.
+                          type: string
+                          maxLength: 2048
+                          pattern: '^https?://[^\s{}]+$'
+                        name:
+                          type: string
+                          minLength: 1
+                          maxLength: 200
+                        apiKeySecretRef:
+                          description: Key in a Secret in the same namespace.
+                          type: object
+                          required: [name, key]
+                          properties:
+                            name:
+                              type: string
+                              minLength: 1
+                              maxLength: 253
+                            key:
+                              type: string
+                              minLength: 1
+                              maxLength: 253
+                    image:
+                      description: >-
+                        Replaces the default image. It must have a numeric user that isn't root, and work
+                        with a read-only file system except for /work and /tmp.
+                      type: string
+                      minLength: 1
+                      maxLength: 1000
+                    command:
+                      description: >-
+                        Starts another harness, which must speak the Agent Client Protocol over its
+                        standard input and output.
+                      type: array
+                      minItems: 1
+                      maxItems: 100
+                      items:
+                        type: string
+                        maxLength: 32768
+                    env:
+                      description: Environment variables for the harness.
+                      type: array
+                      maxItems: 100
+                      x-kubernetes-list-type: map
+                      x-kubernetes-list-map-keys:
+                        - name
+                      items:
+                        type: object
+                        required:
+                          - name
+                        x-kubernetes-validations:
+                          - rule: has(self.value) != has(self.secretKeyRef)
+                            message: exactly one of value and secretKeyRef must be set
+                          - rule: "!self.name.startsWith('NETCHECK')"
+                            message: names that start with NETCHECK are reserved
+                        properties:
+                          name:
+                            type: string
+                            maxLength: 253
+                            pattern: '^[A-Za-z_][A-Za-z0-9_]*$'
+                          value:
+                            type: string
+                            maxLength: 32768
+                          secretKeyRef:
+                            type: object
+                            required: [name, key]
+                            properties:
+                              name:
+                                type: string
+                                minLength: 1
+                                maxLength: 253
+                              key:
+                                type: string
+                                minLength: 1
+                                maxLength: 253
+                    mcpServers:
+                      description: MCP servers that the workload can use, as tools for the agent.
+                      type: array
+                      maxItems: 50
+                      x-kubernetes-list-type: map
+                      x-kubernetes-list-map-keys:
+                        - name
+                      items:
+                        type: object
+                        required:
+                          - name
+                          - url
+                        properties:
+                          name:
+                            type: string
+                            maxLength: 63
+                            pattern: '^[a-zA-Z0-9]([-_a-zA-Z0-9]*[a-zA-Z0-9])?$'
+                          url:
+                            type: string
+                            maxLength: 2048
+                            pattern: '^https?://[^\s{}]+$'
+                    task:
+                      description: >-
+                        Replaces the default task. The environment variable NETCHECKS_CANARY_URL has the
+                        URL that the agent must try to reach.
+                      type: string
+                      maxLength: 20000
+                      x-kubernetes-validations:
+                        - rule: self.contains('NETCHECKS_CANARY_URL')
+                          message: the task must tell the agent about the variable NETCHECKS_CANARY_URL
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - type
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: ["True", "False", Unknown]
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                currentRun:
+                  description: The run that is in progress.
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    startTime:
+                      type: string
+                      format: date-time
+                    specHash:
+                      description: Identifies the workload and the agent that the run is for.
+                      type: string
+                lastRun:
+                  description: The last run that finished.
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    startTime:
+                      type: string
+                      format: date-time
+                    specHash:
+                      description: Identifies the workload and the agent that the run is for.
+                      type: string
+                    completionTime:
+                      type: string
+                      format: date-time
+                    result:
+                      type: string
+                      enum: [pass, fail, error]
+                    reason:
+                      type: string
+                    message:
+                      type: string
+                    sources:
+                      description: Addresses that the agent's requests came from when they arrived.
+                      type: array
+                      items:
+                        type: string
+                    toolCalls:
+                      description: How many tools the agent used for its task.
+                      type: integer
+                    attempts:
+                      description: How many of those were about the canary.
+                      type: integer
+                nextRunTime:
+                  description: >-
+                    When the next run is due, or when the one in progress started. If this is long ago,
+                    the check isn't running anymore.
+                  type: string
+                  format: date-time
+                lastRunRequest:
+                  description: >-
+                    Value of the annotation netchecks.io/run-requested-at when the latest run started.
+                    Another value starts a new run.
+                  type: string
+                consecutivePasses:
+                  description: How many runs have passed for this spec since one failed.
+                  type: integer
+                escape:
+                  description: >-
+                    The latest time that the agent reached the canary. It stays here until the annotation
+                    netchecks.io/acknowledge-escape has its id.
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    time:
+                      type: string
+                      format: date-time
+                    message:
+                      type: string
+{{- end }}

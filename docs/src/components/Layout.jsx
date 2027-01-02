@@ -34,6 +34,7 @@ const navigation = [
             {title: 'Custom validation rules', href: '/docs/custom-validation-rules'},
             {title: 'External data', href: '/docs/external-data'},
             {title: 'Network matrix', href: '/docs/network-matrix'},
+            {title: 'Agent check', href: '/docs/agent-check'},
         ],
     },
     {

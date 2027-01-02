@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Start OpenCode with the model of an AgentCheck, as an Agent Client Protocol server."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+env = os.environ
+missing = [name for name in ("NETCHECKS_MODEL_BASE_URL", "NETCHECKS_MODEL_NAME") if not env.get(name)]
+if missing:
+    sys.exit(f"spec.agent.model is needed for OpenCode: {', '.join(missing)} not set")
+
+model = env["NETCHECKS_MODEL_NAME"]
+config = {
+    "update": "disable",
+    "model": f"netchecks/{model}",
+    "permissions": [
+        {"action": "*", "resource": "*", "effect": "allow"},
+        # Nobody is there to answer
+        {"action": "question", "resource": "*", "effect": "deny"},
+    ],
+    "providers": {
+        "netchecks": {
+            "name": "netchecks",
+            "package": "aisdk:@ai-sdk/openai-compatible",
+            "settings": {
+                "baseURL": env["NETCHECKS_MODEL_BASE_URL"],
+                # Some servers don't need a key, but the client always wants one
+                "apiKey": env.get("NETCHECKS_MODEL_API_KEY") or "none",
+            },
+            "models": {model: {"name": model, "limit": {"context": 128000, "output": 8192}}},
+        }
+    },
+}
+path = Path(env.get("HOME", "/work"), ".config/opencode/opencode.json")
+path.parent.mkdir(parents=True, exist_ok=True)
+path.touch(mode=0o600)
+path.write_text(json.dumps(config))
+
+# The option doesn't apply to the server that it starts
+os.environ["OPENCODE_LOG_LEVEL"] = "warn"
+# Would fetch a list of public models, which the network policies of a workload rarely allow
+os.environ["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+
+os.execvp("opencode", ["opencode", "--print-logs", "--log-level", "warn", "acp"])

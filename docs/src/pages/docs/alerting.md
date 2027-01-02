@@ -29,7 +29,8 @@ helm upgrade --install netchecks netchecks/netchecks \
 ```
 
 This page covers the results of individual checks. For a `NetworkMatrix`, also set up
-[alerts on the matrix itself](/docs/network-matrix#alerts), which notice when its checks have stopped.
+[alerts on the matrix itself](/docs/network-matrix#alerts), which notice when its checks have stopped. The same goes for an
+[`AgentCheck`](/docs/agent-check#conditions).
 
 ## Configure Alerting Rules in Prometheus
 

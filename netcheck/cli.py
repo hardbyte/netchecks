@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import shutil
@@ -10,6 +11,7 @@ from rich import print_json
 from rich.console import Console
 from rich.markup import escape
 
+from netcheck.canary import Canary, CanaryConfigError, parse_tokens
 from netcheck.checks.dns import DEFAULT_DNS_VALIDATION_RULE
 from netcheck.checks.http import NetcheckHttpMethod
 from netcheck.checks.postgres import DEFAULT_POSTGRES_VALIDATION_RULE
@@ -224,6 +226,29 @@ def print_matrix_baseline(
         "that was possible, also if it shouldn't be.",
     ]
     print_manifest(manifest, notes, comments)
+
+
+@app.command()
+def canary(
+    tokens: str = typer.Option(
+        ...,
+        envvar="NETCHECKS_CANARY_TOKENS",
+        help='JSON object with a token for each name, such as {"control": "...", "agent": "..."}',
+    ),
+    port: int = typer.Option(8080, "-p", "--port"),
+):
+    """
+    Record which tokens arrive in connections to this host
+
+    The operator runs this for an AgentCheck. A request for /<control token>/finish ends it, and
+    it then prints what arrived.
+    """
+    try:
+        server = Canary(parse_tokens(tokens))
+    except CanaryConfigError as e:
+        err_console.print(str(e), markup=False, soft_wrap=True)
+        raise typer.Exit(code=1)
+    asyncio.run(server.serve(None, port))
 
 
 @app.command()

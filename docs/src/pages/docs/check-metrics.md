@@ -87,6 +87,7 @@ absent(netchecks_check_status)
 - **Deleted assertion or rule:** its metrics end. The example collector keeps showing them for up to 5 minutes.
 - **One-time assertions** have no metrics, because they aren't expected to run again. Their results are in the `PolicyReport`.
 - **A `NetworkMatrix`** has no check metrics. See [its alerts](/docs/network-matrix#alerts).
+- **An `AgentCheck`** has none either. See [its conditions](/docs/agent-check#conditions).
 
 The metrics cover up to 5,000 rules in a cluster. The example collector accepts exports of up to 32 MiB.
 With your own collector, raise `max_recv_msg_size_mib` of its gRPC receiver if you have thousands of rules,

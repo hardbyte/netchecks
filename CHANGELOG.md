@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`AgentCheck`** ([#381](https://github.com/hardbyte/netchecks/issues/381)) runs an AI agent in the place of a workload, and lets it look for a way to a server that the workload must not reach. Only what arrives at that server decides the result, not what the agent says. The default agent is OpenCode, and any harness that speaks the Agent Client Protocol can take its place. See the [documentation](https://netchecks.io/docs/agent-check).
+- `netcheck canary` runs a server that records which secret tokens reach it.
+- There is a new image, `ghcr.io/hardbyte/netchecks-agent`, with the default agent and its tools. It is only used by an `AgentCheck`.
+
+### Upgrade notes
+
+- The chart adds the AgentCheck CRD, permissions for it, and a network policy for the canary in the operator's namespace. Upgrade the chart, the operator image and the probe image together.
+
 ## 0.11.0
 
 ### Security

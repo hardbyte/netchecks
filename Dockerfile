@@ -1,3 +1,22 @@
+# The driver of an AgentCheck. An init container copies it into the agent's container,
+# which can have any image, so it has to be static.
+FROM --platform=$BUILDPLATFORM rust:1-alpine AS driver
+ARG TARGETARCH
+# Compiles for the other platform without emulation, which would be very slow
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+WORKDIR /build
+COPY agent-driver/Cargo.toml agent-driver/Cargo.lock ./
+COPY agent-driver/src src
+RUN case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-musl ;; \
+      arm64) target=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported platform: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && rustup target add "$target" \
+    && cargo build --release --locked --target "$target" \
+    && install -Dm755 "target/$target/release/netcheck-agent-driver" /out/netcheck-agent-driver
+
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS build
 
 ENV UV_LINK_MODE=copy \
@@ -32,6 +51,7 @@ RUN groupadd --gid 1000 netchecks \
 
 # Copy the virtual environment and application from the build stage
 COPY --from=build /app /app
+COPY --from=driver /out/netcheck-agent-driver /usr/local/bin/netcheck-agent-driver
 
 # Numeric so that Kubernetes can verify `runAsNonRoot`
 USER 1000:1000
