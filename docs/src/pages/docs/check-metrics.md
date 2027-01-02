@@ -7,10 +7,6 @@ A failing check and a check that stopped running need different responses, but a
 result in both cases. The operator exports metrics for each rule of a scheduled `NetworkAssertion` that
 tell them apart.
 
-{% unreleased %}
-These metrics are on `main` and not in a release yet.
-{% /unreleased %}
-
 ---
 
 ## Enable the metrics

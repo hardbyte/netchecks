@@ -110,7 +110,7 @@ The following keys are available in the `data` object for HTTP checks:
 - `status-code` - the HTTP status code
 - `body` - the HTTP response body
 - `headers` - the HTTP response headers
-- `outcome` (unreleased) - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
+- `outcome` - `reached`, `blocked` or `inconclusive`, see [below](#asserting-that-access-is-blocked)
 
 
 {% callout title="Redaction" type="warning" %}
@@ -126,7 +126,7 @@ more difficult! To include them set `disableRedaction` to `true` in the NetworkA
 - `A` - the `A` records returned by the DNS query
 - `canonical_name` - the canonical name returned by the DNS query
 - `expiration` - the expiration time of the DNS record
-- `outcome` (unreleased) - `reached`, `blocked` or `inconclusive`, see [below](#dns-and-postgre-sql)
+- `outcome` - `reached`, `blocked` or `inconclusive`, see [below](#dns-and-postgre-sql)
 
 
 ### Common
@@ -142,11 +142,6 @@ data.
 
 
 ## Rules without a true or false answer
-
-{% unreleased %}
-The current release judges other results by whether they are empty, and `expected: fail` passes when a pattern can't be
-evaluated. It doesn't check rules before it runs them.
-{% /unreleased %}
 
 A pattern has to evaluate to `true` or `false`. Any other result, such as the text of `data.body`, is reported as an
 `error`. Compare the value instead: `data.body == 'true'`.
@@ -183,11 +178,6 @@ another value or an unknown `type`. In both the operator and the CLI, an invalid
 error, stops the run before any check is made.
 
 ## Asserting that access is blocked
-
-{% unreleased %}
-In the current release there is no `outcome`. A rule with `expected: fail` passes whenever the check doesn't
-succeed, including when the hostname doesn't resolve or the server answers with an error.
-{% /unreleased %}
 
 Use `expected: fail` on an `http` or `tcp` rule to assert that a destination is blocked. The probe
 records an `outcome`, which decides the result when the rule has no custom `validate.pattern`:
@@ -249,10 +239,6 @@ A nameserver that is down also times out, and a mistyped hostname gives `NXDOMAI
 `blocked`. Add a `tcp` rule if you need to know that the connection itself is blocked.
 
 ## Proving that a blocked destination is up
-
-{% unreleased %}
-`control` is ignored. Compare the results of the two assertions yourself.
-{% /unreleased %}
 
 A `control` ties an `expected: fail` rule to a rule of another `NetworkAssertion` that checks the same
 destination from somewhere that has access. The blocked result only counts if the control passed at about the

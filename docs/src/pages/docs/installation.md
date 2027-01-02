@@ -27,16 +27,24 @@ helm upgrade --install netchecks netchecks/netchecks -n netchecks --create-names
 
 ### Clusters that already use PolicyReport
 
-`PolicyReport` is a shared resource type, and other tools such as Kyverno install its CRDs too. Helm doesn't replace a
-CRD that already exists. The operator in the current release needs the `v1beta1` version, so check that it is there:
+`PolicyReport` is a shared resource type, and other tools such as Kyverno install its CRDs too. If one of them already
+did, Helm refuses to take over those CRDs. Install Netchecks without them:
+
+```shell
+helm upgrade --install netchecks netchecks/netchecks -n netchecks --create-namespace --set crds.groups.wgpolicyk8s=false
+```
+
+The operator needs the `v1beta1` or `v1alpha2` version. Check which versions are there:
 
 ```shell
 kubectl get crd policyreports.wgpolicyk8s.io -o jsonpath='{.spec.versions[*].name}'
 ```
 
-{% unreleased %}
-The operator also works with CRDs that only have `v1alpha2`.
-{% /unreleased %}
+
+### Upgrading
+
+Read the [changelog](https://github.com/hardbyte/netchecks/blob/main/CHANGELOG.md) first. Upgrading from chart 0.3 or
+earlier needs a one-time step, because `helm upgrade` otherwise fails with `invalid ownership metadata`.
 
 
 ### Static Manifests

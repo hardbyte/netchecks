@@ -85,11 +85,6 @@ the labels your policies select on and the same service account. See
 [Configuring probe pods](/docs/probe-pods).
 {% /callout %}
 
-{% unreleased %}
-Don't copy `app.kubernetes.io/name`, `app.kubernetes.io/instance` or `app.kubernetes.io/component`: the operator
-uses them to find its probes, and no report is written if they change.
-{% /unreleased %}
-
 ## Clean up
 
 ```shell
