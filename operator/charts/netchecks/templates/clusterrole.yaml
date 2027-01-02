@@ -20,6 +20,14 @@ rules:
     resources: [networkmatrices/status, networkmatrices/finalizers]
     verbs: [update]
 
+  # AgentChecks: the same
+  - apiGroups: [netchecks.io]
+    resources: [agentchecks]
+    verbs: [list, get, watch]
+  - apiGroups: [netchecks.io]
+    resources: [agentchecks/status, agentchecks/finalizers]
+    verbs: [update]
+
   # PolicyReports: create and update from probe results
   - apiGroups: [wgpolicyk8s.io]
     resources: [policyreports, clusterpolicyreports]

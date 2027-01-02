@@ -1,0 +1,20 @@
+[package]
+name = "netcheck-agent-driver"
+description = "Runs an agent harness over the Agent Client Protocol for a Netchecks AgentCheck"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/hardbyte/netchecks"
+publish = false
+
+# Every AgentCheck runs this inside of its harness's container, whatever the image is.
+# It is built as a small static binary, so think twice before adding a dependency.
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

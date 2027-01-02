@@ -107,6 +107,11 @@ pub struct OperatorConfig {
     pub probe_resources: Option<ResourceRequirements>,
     /// Pod settings applied to every probe, before per-assertion overrides.
     pub probe_pod: ProbePodConfig,
+    /// Image with the default harness and tools for an AgentCheck.
+    pub agent_image: String,
+    pub agent_image_pull_policy: String,
+    /// The same as `probe_resources`, for the agent's container.
+    pub agent_resources: Option<ResourceRequirements>,
     /// Maximum number of results stored in a PolicyReport.
     pub policy_report_max_results: usize,
 }
@@ -121,10 +126,15 @@ impl OperatorConfig {
                 .unwrap_or_else(|_| "main".to_string()),
             probe_image_pull_policy: std::env::var("PROBE_IMAGE_PULL_POLICY")
                 .unwrap_or_else(|_| "IfNotPresent".to_string()),
-            probe_resources: parse_probe_resources(),
+            probe_resources: parse_resources("PROBE_RESOURCES"),
             probe_pod: std::env::var("PROBE_POD_CONFIG")
                 .map(|raw| ProbePodConfig::from_json(&raw))
                 .unwrap_or_default(),
+            agent_image: std::env::var("AGENT_IMAGE")
+                .unwrap_or_else(|_| "ghcr.io/hardbyte/netchecks-agent:main".to_string()),
+            agent_image_pull_policy: std::env::var("AGENT_IMAGE_PULL_POLICY")
+                .unwrap_or_else(|_| "IfNotPresent".to_string()),
+            agent_resources: parse_resources("AGENT_RESOURCES"),
             policy_report_max_results: std::env::var("POLICY_REPORT_MAX_RESULTS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -133,11 +143,10 @@ impl OperatorConfig {
     }
 }
 
-/// Parse `PROBE_RESOURCES` (JSON-encoded `ResourceRequirements`) from the
-/// environment. Empty / unset / `{}` returns `None`; malformed JSON is logged
+/// Parse JSON-encoded `ResourceRequirements` from an environment variable. Empty / unset / `{}` returns `None`; malformed JSON is logged
 /// and treated as unset so a typo in Helm values can't crash-loop the operator.
-fn parse_probe_resources() -> Option<ResourceRequirements> {
-    let raw = std::env::var("PROBE_RESOURCES").ok()?;
+fn parse_resources(variable: &str) -> Option<ResourceRequirements> {
+    let raw = std::env::var(variable).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "{}" {
         return None;
@@ -147,7 +156,7 @@ fn parse_probe_resources() -> Option<ResourceRequirements> {
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                "PROBE_RESOURCES is not valid JSON ResourceRequirements; ignoring"
+                "{variable} is not valid JSON ResourceRequirements; ignoring"
             );
             None
         }

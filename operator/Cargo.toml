@@ -51,6 +51,9 @@ opentelemetry-otlp = { version = "0.32", features = ["metrics", "grpc-tonic"] }
 chrono = { version = "0.4", features = ["serde"] }
 croner = "5"
 
+# Tokens of an AgentCheck
+getrandom = "0.3"
+
 [profile.release]
 strip = "symbols"
 lto = "thin"

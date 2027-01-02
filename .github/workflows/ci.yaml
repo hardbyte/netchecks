@@ -367,6 +367,79 @@ jobs:
         run: cargo test
         working-directory: operator
 
+  agent_driver_tests:
+    name: Agent Driver Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent-driver -> target
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+        working-directory: agent-driver
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: agent-driver
+      - name: Run tests
+        run: cargo test --locked
+        working-directory: agent-driver
+
+  # Tried out on pull requests, and only published from main.
+  agent_docker:
+    name: Agent Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/hardbyte/netchecks-agent
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - name: Build agent image
+        uses: docker/build-push-action@v7
+        with:
+          context: agent
+          load: true
+          tags: netchecks-agent:test
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+      - name: Build probe image, which has the driver
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: netchecks:test
+          cache-from: type=gha,scope=probe
+      - name: Run the default harness with a scripted model
+        run: agent/test/run.sh netchecks-agent:test netchecks:test
+        timeout-minutes: 5
+      - name: Login to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up QEMU
+        if: github.event_name == 'push'
+        uses: docker/setup-qemu-action@v4
+      - name: Push agent image
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v7
+        with:
+          context: agent
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          cache-from: type=gha,scope=agent
+
   k8s:
     name: Kubernetes Integration Tests
     needs: [probe_docker, operator_docker, operator_docker_merge]

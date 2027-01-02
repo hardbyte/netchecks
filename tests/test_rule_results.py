@@ -491,7 +491,7 @@ def test_crd_accepts_the_same_values(path):
     crd = next(
         doc
         for doc in yaml.safe_load_all(text)
-        if doc and doc["kind"] == "CustomResourceDefinition" and doc["spec"]["group"] == "netchecks.io"
+        if doc and doc["kind"] == "CustomResourceDefinition" and doc["spec"]["names"]["kind"] == "NetworkAssertion"
     )
     spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
     rule = spec["properties"]["rules"]["items"]["properties"]

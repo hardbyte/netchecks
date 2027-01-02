@@ -56,19 +56,19 @@ const RESULT_ANNOTATION: &str = "netchecks.io/result";
 const CONFIG_ANNOTATION: &str = "netchecks.io/config";
 
 /// Reason of the condition for a schedule that can't be parsed.
-const INVALID_SCHEDULE: &str = "InvalidSchedule";
+pub(crate) const INVALID_SCHEDULE: &str = "InvalidSchedule";
 
 /// Asks for a round. Any value counts that the latest round didn't have when it started.
-const RUN_ANNOTATION: &str = "netchecks.io/run-requested-at";
+pub(crate) const RUN_ANNOTATION: &str = "netchecks.io/run-requested-at";
 
 /// How long to wait for the logs of a probe that has finished.
-const LOG_DEADLINE: i64 = 300;
+pub(crate) const LOG_DEADLINE: i64 = 300;
 
 /// How often to look at a running round, in case an event is missed.
 const ROUND_REQUEUE: Duration = Duration::from_secs(60);
 
 /// The longest wait between two looks at a matrix with nothing to do.
-const IDLE_REQUEUE: Duration = Duration::from_secs(3600);
+pub(crate) const IDLE_REQUEUE: Duration = Duration::from_secs(3600);
 
 pub async fn reconcile(
     matrix: Arc<NetworkMatrix>,
@@ -121,7 +121,7 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
             status.observed_generation = generation;
             status.next_round_time = None;
             let ready = condition("Ready", "False", INVALID_SCHEDULE, message);
-            set_condition(&mut status, ready, generation, now);
+            set_condition(&mut status.conditions, ready, generation, now);
             write_status(&matrices, &mut matrix, status).await?;
             return Ok(Action::await_change());
         }
@@ -181,15 +181,20 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
         let generation = matrix.meta().generation;
         if let Err(err) = write_report(ctx, &matrix, &uid, &round, &cells, &summary).await {
             let ready = condition("Ready", "False", "ReportFailed", err.to_string());
-            set_condition(&mut status, ready, generation, now);
+            set_condition(&mut status.conditions, ready, generation, now);
             write_status(&matrices, &mut matrix, status).await?;
             return Err(err);
         }
         for condition in judge_conditions(&matrix.spec, &results, &cells) {
-            set_condition(&mut status, condition, generation, now);
+            set_condition(&mut status.conditions, condition, generation, now);
         }
         let missing = missing_workloads(ctx, &matrix.spec).await;
-        set_condition(&mut status, sources_complete(missing), generation, now);
+        set_condition(
+            &mut status.conditions,
+            sources_complete(missing),
+            generation,
+            now,
+        );
         tracing::info!(name, ?summary, "finished a round");
         status.summary = Some(summary);
         status.current_round = None;
@@ -221,7 +226,7 @@ async fn reconcile_inner(name: &str, ctx: &OperatorContext) -> Result<Action, Re
     )))
 }
 
-fn parse_schedule(schedule: &str) -> Result<Cron, String> {
+pub(crate) fn parse_schedule(schedule: &str) -> Result<Cron, String> {
     CronParser::builder()
         .seconds(Seconds::Disallowed)
         .year(Year::Disallowed)
@@ -259,7 +264,12 @@ fn next_round(
 // Status
 // ---------------------------------------------------------------------------
 
-fn condition(kind: &str, status: &str, reason: &str, message: String) -> MatrixCondition {
+pub(crate) fn condition(
+    kind: &str,
+    status: &str,
+    reason: &str,
+    message: String,
+) -> MatrixCondition {
     MatrixCondition {
         condition_type: kind.into(),
         status: status.into(),
@@ -271,16 +281,15 @@ fn condition(kind: &str, status: &str, reason: &str, message: String) -> MatrixC
 }
 
 /// Add or replace a condition. Its time only changes along with its status.
-fn set_condition(
-    status: &mut NetworkMatrixStatus,
+pub(crate) fn set_condition(
+    conditions: &mut Vec<MatrixCondition>,
     mut condition: MatrixCondition,
     generation: Option<i64>,
     now: DateTime<Utc>,
 ) {
     condition.observed_generation = generation;
     condition.last_transition_time = now;
-    let existing = status
-        .conditions
+    let existing = conditions
         .iter_mut()
         .find(|existing| existing.condition_type == condition.condition_type);
     match existing {
@@ -290,7 +299,7 @@ fn set_condition(
             }
             *existing = condition;
         }
-        None => status.conditions.push(condition),
+        None => conditions.push(condition),
     }
 }
 
@@ -327,7 +336,7 @@ fn refresh_conditions(
         });
         if !is_failing {
             let unknown = condition(kind, "Unknown", reason, message.into());
-            set_condition(status, unknown, generation, now);
+            set_condition(&mut status.conditions, unknown, generation, now);
         }
     }
 }
@@ -1102,7 +1111,7 @@ mod tests {
         let summary = Summary::of(&cells);
         let start = time("2026-01-01T00:00:00Z");
         for condition in judge_conditions(&matrix.spec, &results, &cells) {
-            set_condition(&mut status, condition, Some(1), start);
+            set_condition(&mut status.conditions, condition, Some(1), start);
         }
         status.summary = Some(summary);
 

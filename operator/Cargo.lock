@@ -1348,6 +1348,7 @@ dependencies = [
  "chrono",
  "croner",
  "futures",
+ "getrandom 0.3.4",
  "k8s-openapi",
  "kube",
  "opentelemetry",

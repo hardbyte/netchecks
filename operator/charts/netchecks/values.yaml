@@ -178,3 +178,21 @@ probeConfig:
   tolerations: []
 
   affinity: {}
+
+# The agents that an AgentCheck runs. The other settings of their pods, such as the
+# security contexts, are those of `probeConfig`.
+agentConfig:
+
+  # The default harness and its tools. An AgentCheck can use another image.
+  image:
+    repository: ghcr.io/hardbyte/netchecks-agent
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "512Mi"
+#    limits:
+#      memory: "2Gi"

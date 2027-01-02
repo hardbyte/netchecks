@@ -17,6 +17,33 @@ updates:
       - "docker"
       - "dependencies"
 
+  - package-ecosystem: "docker"
+    directory: "/agent"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Pacific/Auckland"
+    open-pull-requests-limit: 1
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    labels:
+      - "docker"
+      - "dependencies"
+
+  - package-ecosystem: "npm"
+    directory: "/agent"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Pacific/Auckland"
+    open-pull-requests-limit: 1
+    labels:
+      - "docker"
+      - "dependencies"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     open-pull-requests-limit: 1
@@ -60,6 +87,22 @@ updates:
 
   - package-ecosystem: "cargo"
     directory: "/operator"
+    open-pull-requests-limit: 1
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Pacific/Auckland"
+    groups:
+      cargo-packages:
+        patterns:
+          - "*"
+    labels:
+      - "operator"
+      - "dependencies"
+
+  - package-ecosystem: "cargo"
+    directory: "/agent-driver"
     open-pull-requests-limit: 1
     schedule:
       interval: "weekly"

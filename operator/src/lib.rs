@@ -2,8 +2,11 @@
 //!
 //! Watches `NetworkAssertion` custom resources and reconciles them into
 //! probe Jobs (or CronJobs), then collects results into PolicyReports. Does the
-//! same for `NetworkMatrix` resources and ClusterPolicyReports.
+//! same for `NetworkMatrix` resources and ClusterPolicyReports. For `AgentCheck` resources,
+//! it lets an AI agent look for a way around the network controls.
 
+pub mod agent_check;
+pub mod agent_check_reconciler;
 pub mod checks;
 pub mod context;
 pub mod control;

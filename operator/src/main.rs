@@ -2,8 +2,10 @@
 //!
 //! Watches `NetworkAssertion` custom resources and reconciles them into
 //! probe Jobs (or CronJobs), then collects results into PolicyReports. Does the
-//! same for `NetworkMatrix` resources and ClusterPolicyReports.
+//! same for `NetworkMatrix` resources and ClusterPolicyReports, and runs the agents of
+//! `AgentCheck` resources.
 
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,10 +14,13 @@ use k8s_openapi::api::batch::v1::{CronJob, Job};
 use kube::api::ListParams;
 use kube::core::error_boundary::DeserializeGuard;
 use kube::runtime::reflector::ObjectRef;
-use kube::runtime::{watcher, Controller};
+use kube::runtime::{controller, watcher, Controller};
 use kube::{Api, Client, ResourceExt};
+use serde::de::DeserializeOwned;
 use tracing::info;
 
+use netchecks_operator::agent_check::AgentCheck;
+use netchecks_operator::agent_check_reconciler::{self, AGENT_CHECK_LABEL, NAMESPACE_LABEL};
 use netchecks_operator::checks::scheduled_checks;
 use netchecks_operator::context::{OperatorConfig, OperatorContext};
 use netchecks_operator::crd::NetworkAssertion;
@@ -30,7 +35,8 @@ use netchecks_operator::watch_backoff::WatchBackoff;
 /// Only decides what to reconcile. Whether the Job really belongs to the assertion
 /// is checked before its results are used.
 fn assertion_of_job(job: Job) -> Option<ObjectRef<DeserializeGuard<NetworkAssertion>>> {
-    if job.labels().contains_key(MATRIX_LABEL) {
+    let labels = job.labels();
+    if labels.contains_key(MATRIX_LABEL) || labels.contains_key(AGENT_CHECK_LABEL) {
         return None;
     }
     let name = job.labels().get("app.kubernetes.io/instance")?;
@@ -41,21 +47,36 @@ fn matrix_of_job(job: Job) -> Option<ObjectRef<NetworkMatrix>> {
     Some(ObjectRef::new(job.labels().get(MATRIX_LABEL)?))
 }
 
-/// Run the controller for NetworkMatrix resources, once their API is there.
+/// The AgentCheck a Job is for. Its canary is in the operator's namespace.
+fn agent_check_of_job(job: Job) -> Option<ObjectRef<AgentCheck>> {
+    let name = job.labels().get(AGENT_CHECK_LABEL)?;
+    let namespace = job.labels().get(NAMESPACE_LABEL).cloned();
+    Some(ObjectRef::new(name).within(&namespace.or_else(|| job.namespace())?))
+}
+
+/// Wait until the API of a resource is there.
 ///
 /// Its CRD can be missing if the CRDs aren't managed by the Helm chart. That must not
 /// affect NetworkAssertions, or fill the log with failed watches.
-async fn run_matrix_controller(ctx: Arc<OperatorContext>) {
-    let client = ctx.kube_client.clone();
-    let matrices: Api<NetworkMatrix> = Api::all(client.clone());
+async fn wait_for_api<K>(api: &Api<K>, kind: &str)
+where
+    K: Clone + DeserializeOwned + Debug,
+{
     let mut is_reported = false;
-    while let Err(error) = matrices.list(&ListParams::default().limit(1)).await {
+    while let Err(error) = api.list(&ListParams::default().limit(1)).await {
         if !is_reported {
-            tracing::warn!(%error, "NetworkMatrix API not available, will keep looking for it");
+            tracing::warn!(%error, "{kind} API not available, will keep looking for it");
             is_reported = true;
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+}
+
+/// Run the controller for NetworkMatrix resources, once their API is there.
+async fn run_matrix_controller(ctx: Arc<OperatorContext>) {
+    let client = ctx.kube_client.clone();
+    let matrices: Api<NetworkMatrix> = Api::all(client.clone());
+    wait_for_api(&matrices, "NetworkMatrix").await;
 
     Controller::new(matrices, watcher::Config::default())
         .watches(
@@ -73,6 +94,35 @@ async fn run_matrix_controller(ctx: Arc<OperatorContext>) {
         .for_each(|result| async move {
             if let Err(error) = result {
                 tracing::error!(%error, "NetworkMatrix reconcile failed");
+            }
+        })
+        .await;
+}
+
+/// Run the controller for AgentCheck resources, once their API is there.
+async fn run_agent_check_controller(ctx: Arc<OperatorContext>) {
+    let client = ctx.kube_client.clone();
+    let checks: Api<AgentCheck> = Api::all(client.clone());
+    wait_for_api(&checks, "AgentCheck").await;
+
+    Controller::new(checks, watcher::Config::default())
+        .watches(
+            Api::<Job>::all(client),
+            watcher::Config::default().labels(AGENT_CHECK_LABEL),
+            agent_check_of_job,
+        )
+        .trigger_backoff(WatchBackoff::default())
+        .shutdown_on_signal()
+        .run(
+            agent_check_reconciler::reconcile,
+            agent_check_reconciler::error_policy,
+            ctx,
+        )
+        .for_each(|result| async move {
+            match result {
+                // The Jobs of a deleted check are on their way out too.
+                Ok(_) | Err(controller::Error::ObjectNotFound(_)) => {}
+                Err(error) => tracing::error!(%error, "AgentCheck reconcile failed"),
             }
         })
         .await;
@@ -145,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
     observability.mark_ready();
 
     let matrix_controller = tokio::spawn(run_matrix_controller(ctx.clone()));
+    let agent_check_controller = tokio::spawn(run_agent_check_controller(ctx.clone()));
 
     let controller = Controller::new(network_assertions, watcher::Config::default());
     let assertions = controller.store();
@@ -184,7 +235,8 @@ async fn main() -> anyhow::Result<()> {
         .await;
 
     // Let a reconcile that has started finish, but don't wait for a missing CRD.
-    let _ = tokio::time::timeout(Duration::from_secs(10), matrix_controller).await;
+    let others = futures::future::join(matrix_controller, agent_check_controller);
+    let _ = tokio::time::timeout(Duration::from_secs(10), others).await;
 
     observability.mark_not_ready();
     if let Err(error) = observability.shutdown() {
