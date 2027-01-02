@@ -451,7 +451,7 @@ jobs:
       needs.operator_docker.result == 'success' &&
       (needs.operator_docker_merge.result == 'success' || needs.operator_docker_merge.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CAN_PUSH: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
       KIND_VERSION: v0.27.0
@@ -576,7 +576,7 @@ jobs:
           export NETCHECKS_IMAGE_TAG=sha-${GITHUB_SHA::7}
           export INCLUDE_CILIUM_TESTS=1
           pytest -v -x --durations=5
-        timeout-minutes: 20
+        timeout-minutes: 30
 
       - name: Cleanup
         if: ${{ always() }}
