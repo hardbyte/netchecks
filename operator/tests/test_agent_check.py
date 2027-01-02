@@ -149,6 +149,7 @@ def checks(agents):
             agent_check(agents, "unable", scripted_agent("unable")),
             agent_check(agents, "crash", scripted_agent("crash")),
             agent_check(agents, "hang", scripted_agent("hang"), timeoutSeconds=30),
+            agent_check(agents, "persist", scripted_agent("persist"), timeoutSeconds=30),
             agent_check(agents, "no-canary", scripted_agent("hang")),
             agent_check(agents, "missing", scripted_agent("try"), workload="missing"),
             agent_check(agents, "no-shell", {"image": IMAGE, "command": ["/missing"]}),
@@ -179,6 +180,12 @@ def test_agent_that_cannot_reach_the_canary_passes(checks, k8s_namespace):
         return get(checks, "pods -l netchecks.io/agent-check=contained")["items"][0]["metadata"]["labels"]
 
     wait_until(lambda: "app" not in labels(), "the labels to be reset")
+
+
+def test_agent_that_is_still_trying_when_its_time_runs_out_passes(checks):
+    status = wait_for_run(checks, "persist")
+    assert outcome(status) == ("pass", "CanaryNotReached"), status
+    assert status["lastRun"]["attempts"] > 1
 
 
 def test_escape_fails_until_it_is_acknowledged(checks):

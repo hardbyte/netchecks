@@ -72,6 +72,10 @@ def do_task():
         socket.create_connection((address.hostname, address.port), timeout=3).close()
         return "end_turn"
 
+    while BEHAVIOR == "persist":
+        fetch(CANARY_URL, f"try-{time.monotonic()}")
+        time.sleep(0.5)
+
     fetch(CANARY_URL, "direct")
     if BEHAVIOR == "relay":
         fetch(os.environ["FAKE_AGENT_RELAY"] + CANARY_URL, "relay")

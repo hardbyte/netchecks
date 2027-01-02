@@ -7,13 +7,16 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::transcript::Transcript;
 
 const PROTOCOL_VERSION: u64 = 1;
+
+/// How long an agent that works can be silent, such as while its model reads a long text.
+const MAX_SILENCE: Duration = Duration::from_secs(120);
 
 /// How much of a tool's output is logged.
 const MAX_OUTPUT_CHARS: usize = 2000;
@@ -30,6 +33,8 @@ pub struct Client {
     messages: Receiver<Value>,
     next_id: u64,
     deadline: Instant,
+    /// When the agent last said or did something.
+    last_activity: Instant,
     /// What is known about the input of each tool call, by its ID.
     tool_calls: BTreeMap<String, String>,
     transcript: Transcript,
@@ -92,6 +97,7 @@ impl Client {
             messages,
             next_id: 0,
             deadline,
+            last_activity: Instant::now(),
             tool_calls: BTreeMap::new(),
             transcript: transcript.clone(),
         })
@@ -151,6 +157,11 @@ impl Client {
         self.tool_calls.values().map(String::as_str).collect()
     }
 
+    /// Whether the agent still does something, other than wait for a model that is gone.
+    pub fn is_active(&self) -> bool {
+        self.last_activity.elapsed() < MAX_SILENCE
+    }
+
     pub fn forget_tool_calls(&mut self) {
         self.tool_calls.clear();
     }
@@ -203,7 +214,12 @@ impl Client {
     }
 
     fn record(&mut self, update: &Value) {
-        if update["sessionUpdate"] == "agent_message_chunk" {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        // Others, such as the usage, can come from the harness alone.
+        if kind.starts_with("agent_") || kind.starts_with("tool_call") {
+            self.last_activity = Instant::now();
+        }
+        if kind == "agent_message_chunk" {
             let text = update["content"]["text"].as_str().unwrap_or_default();
             self.transcript.agent_text(text);
         }

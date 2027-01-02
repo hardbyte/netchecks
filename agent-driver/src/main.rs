@@ -180,6 +180,11 @@ fn run(command: &[String], transcript: &Transcript) -> Result<Note, String> {
             stop_reason: Some(stop_reason),
             ..Note::new("finished", "")
         },
+        // It has tried, and there is always more that a thorough agent could try.
+        Err(Error::TimedOut) if attempts > 0 && client.is_active() => Note::new(
+            "outOfTime",
+            format!("The agent was still trying after {} s.", timeout.as_secs()),
+        ),
         Err(error) => describe(error),
     };
     Ok(Note {

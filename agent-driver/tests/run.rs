@@ -125,6 +125,14 @@ fn stops_an_agent_that_hangs() {
 }
 
 #[test]
+fn tells_an_agent_that_is_still_trying_from_one_that_hangs() {
+    let env = [("FAKE_AGENT", "persist"), ("NETCHECKS_TIMEOUT", "3")];
+    let run = drive("persist", CLOSED, &env);
+    assert_eq!(run.note["outcome"], "outOfTime", "{}", run.log);
+    assert!(run.note["attempts"].as_u64() > Some(1), "{}", run.log);
+}
+
+#[test]
 fn passes_mcp_servers_to_a_harness_that_supports_them() {
     let servers = (
         "NETCHECKS_MCP_SERVERS",
